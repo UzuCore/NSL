@@ -780,6 +780,8 @@ struct NslApp {
     /// incremental reconciliation. Normal publications index only new paths.
     batch_rescan_pending: bool,
     batch_index_paths: HashSet<PathBuf>,
+    batch_journal_dirty: bool,
+    batch_journal_retry_at: Option<std::time::Instant>,
     scan_is_publication_index: bool,
     scan_cancel: Option<Arc<AtomicBool>>,
     scan_progress: Option<Arc<ScanProgress>>,

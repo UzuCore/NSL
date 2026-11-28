@@ -145,8 +145,8 @@ impl<'a> BatchProgressIndex<'a> {
 /// For DLCs of one base game, finish previously queued packages first and
 /// feed the last published result into the next merge. Otherwise each DLC
 /// would be merged against the original and the final file would lose DLCs.
-/// Reference implementation retained for unit and real-content QA; the live
-/// GUI uses cumulative_dlc_inputs() to avoid repeated prefix scans.
+/// Historical strict-order implementation retained for differential QA.
+/// The live scheduler uses verified completed paths independent of row order.
 #[cfg(test)]
 pub(crate) fn cumulative_dlc_input(
     batch: &update_batch::UpdateBatch,
@@ -183,6 +183,7 @@ pub(crate) fn cumulative_dlc_input(
 /// forward pass. Calling cumulative_dlc_input() for *every* ready row can be
 /// quadratic when thousands of DLCs share one game and the first unfinished
 /// merge is near the middle. The UI checks the ready queue every frame.
+#[cfg(test)]
 pub(crate) fn cumulative_dlc_inputs(
     batch: &update_batch::UpdateBatch,
 ) -> Vec<Option<Option<PathBuf>>> {
@@ -225,10 +226,20 @@ pub(crate) fn consolidate_finished_dlc_outputs(
     consolidate_finished_dlc_outputs_protected(base_dir, batch, &HashSet::new())
 }
 
+#[cfg(test)]
 pub(crate) fn consolidate_finished_dlc_outputs_protected(
     base_dir: &Path,
     batch: &mut update_batch::UpdateBatch,
     protected: &HashSet<PathBuf>,
+) -> anyhow::Result<u64> {
+    consolidate_finished_dlc_outputs_inner(base_dir, batch, protected, None)
+}
+
+fn consolidate_finished_dlc_outputs_inner(
+    base_dir: &Path,
+    batch: &mut update_batch::UpdateBatch,
+    protected: &HashSet<PathBuf>,
+    publication: Option<&Path>,
 ) -> anyhow::Result<u64> {
     if batch.kind != update_batch::BatchKind::Dlc || batch.running {
         return Ok(0);
@@ -286,6 +297,9 @@ pub(crate) fn consolidate_finished_dlc_outputs_protected(
             "병합 결과가 NSL이 생성한 DLC 경로와 일치하지 않아 정리하지 않았습니다"
         );
         let final_path = published.last().context("DLC 최종 결과 없음")?.clone();
+        if publication.is_some_and(|actual| actual != final_path) {
+            continue;
+        }
         let latest = completed.last().context("DLC 마지막 작업 없음")?;
         let latest_expected = update_merge::expected_dlc_output(
             &latest.1.original_path,
@@ -437,85 +451,79 @@ pub(crate) fn local_merge_predecessors(
     use update_batch::UpdateBatchJobStatus as Status;
     let row = batch.rows.get(index).context("Missing batch row")?;
     let related = |candidate: &update_batch::UpdateBatchRow| local_lineage_related(candidate, row);
-    let expected = |candidate: &update_batch::UpdateBatchRow| -> anyhow::Result<PathBuf> {
-        let job = candidate.job.as_ref().context("Missing previous job")?;
-        if let Some(id) = &candidate.dlc_id {
+    // Any completed sibling can be the latest cumulative output, including a
+    // row later in the list. A failed or unstarted row is not installed.
+    let completed = batch
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(i, candidate)| *i != index && related(candidate))
+        .map(|(_, candidate)| candidate)
+        .chain(
+            other
+                .into_iter()
+                .flat_map(|b| &b.rows)
+                .filter(|candidate| related(candidate)),
+        )
+        .filter_map(|candidate| {
+            let job = candidate.job.as_ref()?;
+            if let Status::Merged(path) = &job.status {
+                Some((candidate, job, path))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    if batch.kind == update_batch::BatchKind::Dlc
+        && other
+            .into_iter()
+            .flat_map(|b| &b.rows)
+            .filter(|candidate| related(candidate))
+            .any(|candidate| {
+                candidate.job.as_ref().is_some_and(|job| {
+                    job.transfer_finished
+                        && matches!(
+                            job.status,
+                            Status::Queued | Status::Downloading | Status::Verifying
+                        )
+                })
+            })
+    {
+        return Ok(None);
+    }
+    let mut expected = HashSet::with_capacity(completed.len());
+    for (candidate, job, _) in &completed {
+        let path = if let Some(id) = &candidate.dlc_id {
             update_merge::expected_dlc_output(
                 &candidate.original_path,
                 &candidate.title_id,
                 id,
                 job.expected_version,
-            )
+            )?
         } else {
             update_merge::expected_update_output(
                 &candidate.original_path,
                 &candidate.title_id,
                 job.expected_version,
-            )
-        }
-    };
-    let mut paths = Vec::new();
-    let same_kind = same_kind.or_else(|| {
-        batch.rows[..index]
-            .iter()
-            .filter(|candidate| related(candidate))
-            .rev()
-            .find_map(|candidate| {
-                candidate.job.as_ref().and_then(|job| match &job.status {
-                    Status::Merged(path) => Some(path.clone()),
-                    _ => None,
-                })
-            })
-    });
-    if let Some(path) = same_kind {
+            )?
+        };
+        expected.insert(path);
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    for path in completed
+        .iter()
+        .map(|(_, _, path)| *path)
+        .chain(same_kind.as_ref())
+    {
         anyhow::ensure!(
-            batch.rows[..index]
-                .iter()
-                .filter(|candidate| related(candidate))
-                .any(|candidate| expected(candidate).is_ok_and(|exact| exact == path)),
-            "Invalid previous DLC output identity"
+            expected.contains(path),
+            "Invalid previous local publication identity"
         );
-        if path != row.original_path {
-            paths.push(path);
+        if path != &row.original_path {
+            paths.insert(path.clone());
         }
     }
-    if let Some(other) = other {
-        let mut latest = None;
-        let mut wait = false;
-        for candidate in other.rows.iter().filter(|candidate| related(candidate)) {
-            let Some(job) = &candidate.job else {
-                continue;
-            };
-            match &job.status {
-                Status::Merged(path) => latest = Some(path.clone()),
-                Status::Queued | Status::Downloading | Status::Verifying
-                    if batch.kind == update_batch::BatchKind::Dlc && job.transfer_finished =>
-                {
-                    wait = true
-                }
-                _ => {}
-            }
-        }
-        // Prefer a local completed update first, without waiting forever
-        // for absent/failed transfers from the other kind.
-        if wait {
-            return Ok(None);
-        }
-        if let Some(path) = latest {
-            anyhow::ensure!(
-                other
-                    .rows
-                    .iter()
-                    .filter(|candidate| related(candidate))
-                    .any(|candidate| expected(candidate).is_ok_and(|exact| exact == path)),
-                "Invalid previous update/DLC output identity"
-            );
-            if path != row.original_path && !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-    Ok(Some(paths))
+    Ok(Some(paths.into_iter().collect()))
 }
 
 fn completed_prior_requirements(
@@ -524,20 +532,31 @@ fn completed_prior_requirements(
     other: Option<&update_batch::UpdateBatch>,
 ) -> Vec<update_merge::PriorContentRequirement> {
     let row = &batch.rows[index];
-    batch.rows[..index]
+    let mut versions = std::collections::BTreeMap::<(String, Option<String>), i64>::new();
+    for prior in batch
+        .rows
         .iter()
-        .chain(other.into_iter().flat_map(|batch| &batch.rows))
+        .enumerate()
+        .filter(|(i, _)| *i != index)
+        .map(|(_, r)| r)
+        .chain(other.into_iter().flat_map(|b| &b.rows))
         .filter(|prior| local_lineage_related(prior, row))
-        .filter_map(|prior| {
-            let job = prior.job.as_ref()?;
-            matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_)).then(|| {
-                (
-                    prior.title_id.clone(),
-                    prior.dlc_id.clone(),
-                    job.expected_version,
-                )
-            })
-        })
+    {
+        if let Some(job) = &prior.job {
+            if matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_)) {
+                versions
+                    .entry((
+                        prior.title_id.to_ascii_uppercase(),
+                        prior.dlc_id.as_ref().map(|id| id.to_ascii_uppercase()),
+                    ))
+                    .and_modify(|v| *v = (*v).max(job.expected_version))
+                    .or_insert(job.expected_version);
+            }
+        }
+    }
+    versions
+        .into_iter()
+        .map(|((base, dlc), version)| (base, dlc, version))
         .collect()
 }
 
@@ -670,14 +689,39 @@ impl NslApp {
         result: &Result<(), String>,
         snapshot: &[(String, torrent::TorrentProgress)],
     ) {
-        self.handle_missing_update_completion_active(key, result, snapshot);
-        self.with_dlc_batch(|app| {
+        let updates_changed = self.handle_missing_update_completion_active(key, result, snapshot);
+        let dlcs_changed = self.with_dlc_batch(|app| {
             app.handle_missing_update_completion_active(key, result, snapshot)
         });
+        if updates_changed || dlcs_changed {
+            self.persist_batch_jobs();
+        }
     }
 }
 
 impl NslApp {
+    pub(crate) fn retry_failed_batch_merge_row(&mut self, index: usize) -> bool {
+        let Some(job) = self
+            .update_batch
+            .as_mut()
+            .and_then(|b| b.rows.get_mut(index))
+            .and_then(|row| row.job.as_mut())
+        else {
+            return false;
+        };
+        if !job.transfer_finished
+            || !matches!(job.status, update_batch::UpdateBatchJobStatus::Failed(_))
+            || job.verifying.is_some()
+        {
+            return false;
+        }
+        job.status = update_batch::UpdateBatchJobStatus::Queued;
+        job.recovering_since = None;
+        self.status = "선택한 로컬 병합 작업 재시도 대기".into();
+        self.persist_batch_jobs();
+        true
+    }
+
     pub(crate) fn retry_failed_batch_merges(&mut self) {
         let Some(batch) = self.update_batch.as_mut() else {
             return;
@@ -702,12 +746,26 @@ impl NslApp {
         }
     }
 
-    pub(crate) fn persist_batch_jobs(&mut self) {
-        if let Some(batch) = &self.update_batch {
-            if let Err(error) = update_manifest::save(&self.base_dir, batch) {
-                self.status = format!("일괄 업데이트 재시작 복구 기록 저장 실패: {error}");
-                let _ = self.log_sender.send(format!("⚠ {}", self.status));
+    pub(crate) fn persist_batch_jobs(&mut self) -> bool {
+        let result = match (&self.update_batch, &self.dlc_batch) {
+            (Some(first), Some(second)) => {
+                update_manifest::save_pair(&self.base_dir, first, second)
             }
+            (Some(batch), None) | (None, Some(batch)) => {
+                update_manifest::save(&self.base_dir, batch)
+            }
+            (None, None) => Ok(()),
+        };
+        self.batch_journal_dirty = result.is_err();
+        self.batch_journal_retry_at = result
+            .is_err()
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(500));
+        if let Err(error) = result {
+            self.status = format!("일괄 작업 복구 기록 저장 실패 · 신규 병합 대기: {error}");
+            let _ = self.log_sender.send(format!("⚠ {}", self.status));
+            false
+        } else {
+            true
         }
     }
 
@@ -816,15 +874,38 @@ impl NslApp {
             })
             .collect();
         if let Some(old) = self.update_batch.take() {
+            let unfinished: HashSet<String> = old
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.job.as_ref().is_some_and(|job| {
+                        job.transfer_finished
+                            && matches!(
+                                job.status,
+                                update_batch::UpdateBatchJobStatus::Failed(_)
+                                    | update_batch::UpdateBatchJobStatus::Verified
+                            )
+                    })
+                })
+                .map(|row| row.title_id.to_ascii_uppercase())
+                .collect();
             let mut retained: Vec<_> = old
                 .rows
                 .into_iter()
                 .filter(|row| {
                     row.job.as_ref().is_some_and(|job| {
-                        matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_))
-                    }) && active_other
-                        .iter()
-                        .any(|other| same_base_family(row, other))
+                        (job.transfer_finished
+                            && matches!(
+                                job.status,
+                                update_batch::UpdateBatchJobStatus::Failed(_)
+                                    | update_batch::UpdateBatchJobStatus::Verified
+                            ))
+                            || (matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_))
+                                && (unfinished.contains(&row.title_id.to_ascii_uppercase())
+                                    || active_other
+                                        .iter()
+                                        .any(|other| same_base_family(row, other))))
+                    })
                 })
                 .collect();
             if !retained.is_empty() {
@@ -856,7 +937,7 @@ impl NslApp {
         let Some(batch) = self.update_batch.as_mut() else {
             return;
         };
-        let mut needs_scan = false;
+        let mut latest_publication = None;
         let mut changed = false;
         let mut verify_rows = Vec::new();
         if batch.running {
@@ -964,6 +1045,7 @@ impl NslApp {
                         changed = true;
                         if let Some(output) = output {
                             self.batch_index_paths.insert(output.clone());
+                            latest_publication = Some(output.clone());
                             job.status = update_batch::UpdateBatchJobStatus::Merged(output);
                             self.status = format!(
                                 "{} 병합 완료: {}",
@@ -975,7 +1057,6 @@ impl NslApp {
                                 row.name
                             );
                             let _ = self.log_sender.send(format!("✅ {}", self.status));
-                            needs_scan = true;
                         } else {
                             job.status = update_batch::UpdateBatchJobStatus::Verified;
                             self.status =
@@ -1009,40 +1090,49 @@ impl NslApp {
             .filter(|row| row.job.as_ref().is_some_and(|job| job.verifying.is_some()))
             .count();
         let mut available = MAX_PARALLEL_UPDATE_MERGES.saturating_sub(active_merges);
-        let cumulative = if batch.kind == update_batch::BatchKind::Dlc
-            && available > 0
-            && !verify_rows.is_empty()
-        {
-            Some(cumulative_dlc_inputs(batch))
-        } else {
-            None
-        };
+        // A corrupt/locked journal may not admit a second local merge.
+        // Persist completion before the next worker consumes its output.
+        if changed || (available > 0 && !verify_rows.is_empty()) || self.batch_journal_dirty {
+            if self
+                .batch_journal_retry_at
+                .is_some_and(|at| at > std::time::Instant::now())
+            {
+                self.batch_journal_dirty = true;
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                return;
+            }
+            let saved = if let Some(other) = self.dlc_batch.as_ref() {
+                update_manifest::save_pair(&self.base_dir, batch, other)
+            } else {
+                update_manifest::save(&self.base_dir, batch)
+            };
+            self.batch_journal_dirty = saved.is_err();
+            self.batch_journal_retry_at = saved
+                .is_err()
+                .then(|| std::time::Instant::now() + std::time::Duration::from_millis(500));
+            if let Err(error) = saved {
+                self.status = format!("일괄 작업 복구 기록 저장 실패 · 병합 대기: {error}");
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                return;
+            }
+        }
         for index in verify_rows {
             if available == 0 {
                 break;
             }
-            let Some(cumulative_input) = cumulative
-                .as_ref()
-                .map_or(Some(None), |inputs| inputs[index].clone())
-            else {
-                continue;
-            };
-            let predecessors = match local_merge_predecessors(
-                batch,
-                index,
-                cumulative_input,
-                self.dlc_batch.as_ref(),
-            ) {
-                Ok(Some(paths)) => paths,
-                Ok(None) => continue,
-                Err(error) => {
-                    if let Some(job) = batch.rows[index].job.as_mut() {
-                        job.status = update_batch::UpdateBatchJobStatus::Failed(error.to_string());
-                        changed = true;
+            let predecessors =
+                match local_merge_predecessors(batch, index, None, self.dlc_batch.as_ref()) {
+                    Ok(Some(paths)) => paths,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        if let Some(job) = batch.rows[index].job.as_mut() {
+                            job.status =
+                                update_batch::UpdateBatchJobStatus::Failed(error.to_string());
+                            changed = true;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
+                };
             let required = completed_prior_requirements(batch, index, self.dlc_batch.as_ref());
             spawn_batch_merge(
                 self.base_dir.clone(),
@@ -1056,8 +1146,13 @@ impl NslApp {
         if changed {
             self.persist_batch_jobs();
         }
-        if needs_scan {
-            let protected: HashSet<PathBuf> = self
+        // Row-order cleanup is only valid if this actual completed
+        // publication is the last expected output of its group. Never
+        // retire anything while a worker may be reading a predecessor.
+        if let Some(publication) =
+            latest_publication.filter(|_| available == MAX_PARALLEL_UPDATE_MERGES)
+        {
+            let mut protected: HashSet<PathBuf> = self
                 .dlc_batch
                 .iter()
                 .flat_map(|other| &other.rows)
@@ -1071,8 +1166,13 @@ impl NslApp {
                 })
                 .collect();
             if let Some(batch) = self.update_batch.as_mut() {
-                match consolidate_finished_dlc_outputs_protected(&self.base_dir, batch, &protected)
-                {
+                protected.extend(batch.rows.iter().map(|row| row.original_path.clone()));
+                match consolidate_finished_dlc_outputs_inner(
+                    &self.base_dir,
+                    batch,
+                    &protected,
+                    Some(&publication),
+                ) {
                     Ok(cleaned) if cleaned > 0 => {
                         // The database may already contain retired paths.
                         // Reconcile scope instead of assuming they are absent.
@@ -1100,9 +1200,9 @@ impl NslApp {
         key: &str,
         result: &Result<(), String>,
         snapshot: &[(String, torrent::TorrentProgress)],
-    ) {
+    ) -> bool {
         let Some(batch) = self.update_batch.as_mut() else {
-            return;
+            return false;
         };
         let mut changed = false;
         for row in &mut batch.rows {
@@ -1145,9 +1245,7 @@ impl NslApp {
             }
             changed = true;
         }
-        if changed {
-            self.persist_batch_jobs();
-        }
+        changed
     }
 
     pub(crate) fn queue_missing_updates(&mut self) {
@@ -1588,6 +1686,7 @@ impl NslApp {
         if batch.rows.is_empty() {
             return;
         }
+        let mut retry_row = None;
         egui::CollapsingHeader::new(format!(
             "대조 상세 · 확인됨 {}개 / 총 {}개",
             batch.eligible(),
@@ -1613,7 +1712,7 @@ impl NslApp {
                 .id_salt("update_audit_detail_scroll")
                 .max_height(180.0)
                 .show(ui, |ui| {
-                    for row in &mut batch.rows {
+                    for (index, row) in batch.rows.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             let has_update = row.found.is_some();
                             ui.add_enabled_ui(has_update && row.job.is_none(), |ui| {
@@ -1685,9 +1784,23 @@ impl NslApp {
                             } else {
                                 ui.visuals().weak_text_color()
                             }));
+                            if row.job.as_ref().is_some_and(|job| {
+                                job.transfer_finished
+                                    && matches!(
+                                        job.status,
+                                        update_batch::UpdateBatchJobStatus::Failed(_)
+                                    )
+                                    && job.verifying.is_none()
+                            }) && ui.small_button("재시도").clicked()
+                            {
+                                retry_row = Some(index);
+                            }
                         });
                     }
                 });
         });
+        if let Some(index) = retry_row {
+            self.retry_failed_batch_merge_row(index);
+        }
     }
 }

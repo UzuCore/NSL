@@ -386,6 +386,7 @@ fn real_package_fast_nsz_equivalence() {
             disabled_tool: &tool,
             prod_keys: &prod_keys,
             control: None,
+            preflight: None,
         },
         &mut keys,
         &cancel,

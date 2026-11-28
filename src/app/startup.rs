@@ -87,6 +87,8 @@ impl NslApp {
             scan_result: None,
             batch_rescan_pending: false,
             batch_index_paths: HashSet::new(),
+            batch_journal_dirty: false,
+            batch_journal_retry_at: None,
             scan_is_publication_index: false,
             scan_cancel: None,
             scan_progress: None,
@@ -261,6 +263,11 @@ impl NslApp {
                         batch.rows.len()
                     ));
                 }
+                app.batch_index_paths
+                    .extend(update_manifest::restored_publication_paths(
+                        updates.as_ref(),
+                        dlcs.as_ref(),
+                    ));
                 app.update_batch = updates;
                 app.dlc_batch = dlcs;
             }

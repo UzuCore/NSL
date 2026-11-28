@@ -290,6 +290,8 @@ pub(super) struct FastNszRequest<'a> {
     pub(super) disabled_tool: &'a Path,
     pub(super) prod_keys: &'a Path,
     pub(super) control: Option<&'a MergeControl>,
+    /// Same invocation's native preflight, guarded by outer input stamps.
+    pub(super) preflight: Option<(&'a [CnmtInfo], &'a [CnmtInfo])>,
 }
 
 /// Returns None for formats/layouts that must use the existing NSRP route.
@@ -309,6 +311,7 @@ pub(super) fn try_merge_nsz_fast(
         disabled_tool,
         prod_keys,
         control,
+        preflight,
     } = request;
     let ext = |path: &Path| {
         path.extension()
@@ -357,23 +360,30 @@ pub(super) fn try_merge_nsz_fast(
     {
         return Ok(None);
     }
-    let (_, base_cnmts, _) = cnmt::discover_game_metadata(
-        original,
-        &work.join("fast_meta_base"),
-        disabled_tool,
-        prod_keys,
-        cancel,
-    )
-    .context("NSZ 원본 CNMT 분석 실패")?;
-    let (_, patch_cnmts, _) = cnmt::discover_game_metadata(
-        patch,
-        &work.join("fast_meta_patch"),
-        disabled_tool,
-        prod_keys,
-        cancel,
-    )
-    .context("추가 패키지 NSP/NSZ CNMT 분석 실패")?;
-    let Some(candidates) = latest_candidates(base_id, version, dlc_id, &base_cnmts, &patch_cnmts)?
+    let discovered;
+    let (base_cnmts, patch_cnmts) = if let Some(preflight) = preflight {
+        preflight
+    } else {
+        let (_, base_cnmts, _) = cnmt::discover_game_metadata(
+            original,
+            &work.join("fast_meta_base"),
+            disabled_tool,
+            prod_keys,
+            cancel,
+        )
+        .context("NSZ 원본 CNMT 분석 실패")?;
+        let (_, patch_cnmts, _) = cnmt::discover_game_metadata(
+            patch,
+            &work.join("fast_meta_patch"),
+            disabled_tool,
+            prod_keys,
+            cancel,
+        )
+        .context("추가 패키지 NSP/NSZ CNMT 분석 실패")?;
+        discovered = (base_cnmts, patch_cnmts);
+        (discovered.0.as_slice(), discovered.1.as_slice())
+    };
+    let Some(candidates) = latest_candidates(base_id, version, dlc_id, base_cnmts, patch_cnmts)?
     else {
         return Ok(None);
     };
@@ -754,6 +764,7 @@ mod tests {
                 disabled_tool: &temp.path().join("no_tools.exe"),
                 prod_keys: &temp.path().join("missing_keys"),
                 control: None,
+                preflight: None,
             },
             &mut KeySet::default(),
             &AtomicBool::new(false),

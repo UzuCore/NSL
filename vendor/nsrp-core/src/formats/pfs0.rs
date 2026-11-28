@@ -274,7 +274,10 @@ where
             bail!("중복 PFS0 파일명: {name}");
         }
         string_offsets.push(u32::try_from(strings.len()).context("PFS0 문자열 테이블 크기 초과")?);
-        if strings.len().saturating_add(name.len()).saturating_add(1) > MAX_STRING_TABLE as usize {
+        // Include the mandatory final padding in the parser's 64MiB bound.
+        if strings.len().saturating_add(name.len()).saturating_add(1)
+            > MAX_STRING_TABLE as usize - 32
+        {
             bail!("PFS0 문자열 테이블이 너무 큽니다");
         }
         strings.extend_from_slice(name.as_bytes());
@@ -327,7 +330,10 @@ where
         out.flush()?;
         drop(out);
         let actual = fs::metadata(staged.path())?.len();
-        if actual != end || actual != aligned_header as u64 + total_data {
+        let expected = (aligned_header as u64)
+            .checked_add(total_data)
+            .context("PFS0 final size overflow")?;
+        if actual != end || actual != expected {
             bail!("PFS0 패키지 길이 검증 실패");
         }
         Ok(())
@@ -364,7 +370,10 @@ pub fn build_from_sources(
         if !seen.insert(name.to_lowercase()) {
             bail!("중복 PFS0 파일명: {name}");
         }
-        if strings.len().saturating_add(name.len()).saturating_add(1) > MAX_STRING_TABLE as usize {
+        // Include the mandatory final padding in the parser's 64MiB bound.
+        if strings.len().saturating_add(name.len()).saturating_add(1)
+            > MAX_STRING_TABLE as usize - 32
+        {
             bail!("PFS0 문자열 테이블이 너무 큽니다");
         }
         string_offsets.push(strings.len() as u32);
@@ -411,13 +420,28 @@ pub fn build_from_sources(
             match source {
                 Pfs0Source::File(path) => {
                     let src = cached_source_reader(&mut readers, path, buf.len())?;
+                    anyhow::ensure!(
+                        src.get_ref().metadata()?.len() == size,
+                        "PFS0 input size changed before copy"
+                    );
                     src.seek(SeekFrom::Start(0))?;
                     copy_bounded(src, &mut out, size, &mut buf, cancel)?;
+                    anyhow::ensure!(
+                        src.get_ref().metadata()?.len() == size,
+                        "PFS0 input size changed during copy"
+                    );
                 }
                 Pfs0Source::Region {
                     container, offset, ..
                 } => {
                     let reader = cached_source_reader(&mut readers, container, buf.len())?;
+                    anyhow::ensure!(
+                        offset.checked_add(size).is_some_and(|end| reader
+                            .get_ref()
+                            .metadata()
+                            .is_ok_and(|meta| end <= meta.len())),
+                        "PFS0 input region changed before copy"
+                    );
                     reader.seek(SeekFrom::Start(*offset))?;
                     copy_bounded(reader, &mut out, size, &mut buf, cancel)?;
                 }
@@ -463,7 +487,13 @@ fn cached_source_reader<'a>(
 }
 
 fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
         bail!("안전하지 않은 컨테이너 파일명: {name:?}");
     }
     Ok(())
@@ -789,6 +819,23 @@ mod tests {
         assert!(result.is_err());
         assert!(!path.exists());
         assert_eq!(fs::read_dir(root.path())?.count(), 0);
+        Ok(())
+    }
+    #[test]
+    fn stage146_embedded_nul_filename_and_cancel_preserve_original() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("safe.nsp");
+        let original = b"existing user file";
+        fs::write(&output, original)?;
+        let cancel = AtomicBool::new(false);
+        assert!(
+            build_from_streams(&["bad\0name.nca".into()], &output, &cancel, |_, _| panic!(
+                "invalid name writer executed"
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(&output)?, original);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 }

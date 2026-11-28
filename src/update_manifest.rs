@@ -108,8 +108,8 @@ fn validate_job_identity(job: &SavedJob) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn save(base_dir: &Path, batch: &UpdateBatch) -> Result<()> {
-    let mut jobs: Vec<SavedJob> = batch
+fn snapshot_jobs(batch: &UpdateBatch) -> Vec<SavedJob> {
+    batch
         .rows
         .iter()
         .filter_map(|row| {
@@ -133,7 +133,11 @@ pub(crate) fn save(base_dir: &Path, batch: &UpdateBatch) -> Result<()> {
                 status: job.status.clone(),
             })
         })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn save(base_dir: &Path, batch: &UpdateBatch) -> Result<()> {
+    let mut jobs = snapshot_jobs(batch);
     // Every UI mutation replaces only its own kind; keep the other kind's
     // recovery entries in the same atomic journal. Fail closed if the old
     // journal is corrupt rather than silently losing pending downloads.
@@ -145,6 +149,27 @@ pub(crate) fn save(base_dir: &Path, batch: &UpdateBatch) -> Result<()> {
                 .filter(|job| job.kind != batch.kind),
         );
     }
+    write_jobs(base_dir, jobs)
+}
+
+/// One atomic checkpoint when two local batch views change together.
+/// A shared completion must not leave one kind committed and the other
+/// stale. The previous journal must still be readable before replacing it.
+pub(crate) fn save_pair(base_dir: &Path, first: &UpdateBatch, second: &UpdateBatch) -> Result<()> {
+    anyhow::ensure!(
+        first.kind != second.kind,
+        "Batch checkpoint kinds must differ"
+    );
+    read_manifest(base_dir)?;
+    let mut jobs = snapshot_jobs(first);
+    jobs.extend(snapshot_jobs(second));
+    write_jobs(base_dir, jobs)
+}
+
+fn write_jobs(base_dir: &Path, mut jobs: Vec<SavedJob>) -> Result<()> {
+    // Stable ordering avoids rewriting the same content merely because the
+    // DLC tab temporarily swaps the active view.
+    jobs.sort_by_key(|job| job.kind == BatchKind::Dlc);
     let file = manifest_file(base_dir);
     if jobs.is_empty() {
         if let Err(error) = fs::remove_file(&file) {
@@ -264,6 +289,46 @@ pub(crate) fn load_all(base_dir: &Path) -> Result<(Option<UpdateBatch>, Option<U
         restore_batch(BatchKind::Update, updates),
         restore_batch(BatchKind::Dlc, dlcs),
     ))
+}
+
+pub(crate) fn restored_publication_paths(
+    first: Option<&UpdateBatch>,
+    second: Option<&UpdateBatch>,
+) -> std::collections::HashSet<PathBuf> {
+    let rows = first
+        .into_iter()
+        .chain(second)
+        .flat_map(|batch| &batch.rows);
+    let mut expected = std::collections::HashSet::new();
+    let mut published = std::collections::HashSet::new();
+    for row in rows {
+        let Some(job) = &row.job else {
+            continue;
+        };
+        let UpdateBatchJobStatus::Merged(path) = &job.status else {
+            continue;
+        };
+        let exact = if let Some(id) = &row.dlc_id {
+            crate::update_merge::expected_dlc_output(
+                &row.original_path,
+                &row.title_id,
+                id,
+                job.expected_version,
+            )
+        } else {
+            crate::update_merge::expected_update_output(
+                &row.original_path,
+                &row.title_id,
+                job.expected_version,
+            )
+        };
+        if let Ok(exact) = exact {
+            expected.insert(exact);
+        }
+        published.insert(path.clone());
+    }
+    published.retain(|path| expected.contains(path));
+    published
 }
 
 #[cfg(test)]
@@ -634,5 +699,104 @@ mod tests {
             Some(Vec::new()),
             "the current source already is the predecessor; worker must validate its contents"
         );
+    }
+    #[test]
+    fn stage135_shared_completion_checkpoint_is_atomic_and_order_independent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut updates = example_batch(dir.path());
+        let mut dlcs = example_batch(dir.path());
+        dlcs.kind = BatchKind::Dlc;
+        dlcs.rows[0].dlc_id = Some("0100D2C0115B7001".into());
+        dlcs.rows[0].job.as_mut().unwrap().expected_version = 0;
+        let update = updates.rows[0].job.as_mut().unwrap();
+        update.transfer_finished = true;
+        update.status = UpdateBatchJobStatus::Queued;
+        let dlc = dlcs.rows[0].job.as_mut().unwrap();
+        dlc.transfer_finished = true;
+        dlc.status = UpdateBatchJobStatus::Queued;
+        // Both completion records may reference a shared existing session.
+        // No transport admission or remote metadata resolution is performed.
+        dlc.key = update.key.clone();
+        dlc.directory = update.directory.clone();
+        dlc.output = dlc.directory.join("other-local-payload.nsp");
+        save_pair(dir.path(), &updates, &dlcs)?;
+        let path = manifest_file(dir.path());
+        let first = fs::read(&path)?;
+        save_pair(dir.path(), &dlcs, &updates)?;
+        assert_eq!(
+            fs::read(&path)?,
+            first,
+            "tab swaps must not rewrite the journal"
+        );
+        let (u, d) = load_all(dir.path())?;
+        let u = u.unwrap();
+        let d = d.unwrap();
+        assert!(u.rows[0].job.as_ref().unwrap().transfer_finished);
+        assert!(d.rows[0].job.as_ref().unwrap().transfer_finished);
+        assert_eq!(
+            u.rows[0].job.as_ref().unwrap().key,
+            d.rows[0].job.as_ref().unwrap().key
+        );
+        fs::write(&path, b"corrupt checkpoint")?;
+        assert!(save_pair(dir.path(), &updates, &dlcs).is_err());
+        assert_eq!(fs::read(&path)?, b"corrupt checkpoint");
+        Ok(())
+    }
+
+    #[test]
+    fn stage134_replay_only_exact_published_sibling_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut updates = example_batch(dir.path());
+        let mut dlcs = example_batch(dir.path());
+        dlcs.kind = BatchKind::Dlc;
+        dlcs.rows[0].dlc_id = Some("0100D2C0115B7001".into());
+        dlcs.rows[0].job.as_mut().unwrap().expected_version = 0;
+        let row = &updates.rows[0];
+        let exact = crate::update_merge::expected_update_output(
+            &row.original_path,
+            &row.title_id,
+            row.job.as_ref().unwrap().expected_version,
+        )?;
+        updates.rows[0].job.as_mut().unwrap().status = UpdateBatchJobStatus::Merged(exact.clone());
+        dlcs.rows[0].job.as_mut().unwrap().status =
+            UpdateBatchJobStatus::Merged(dir.path().join("user-original.nsz"));
+        assert_eq!(
+            restored_publication_paths(Some(&updates), Some(&dlcs)),
+            std::collections::HashSet::from([exact])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage136_later_completed_dlc_is_a_predecessor_for_earlier_failed_retry() -> Result<()> {
+        use crate::app::update_batch::local_merge_predecessors;
+        let dir = tempfile::tempdir()?;
+        let mut dlcs = example_batch(dir.path());
+        dlcs.kind = BatchKind::Dlc;
+        dlcs.rows[0].dlc_id = Some("0100D2C0115B7001".into());
+        dlcs.rows[0].job.as_mut().unwrap().expected_version = 0;
+        dlcs.rows[0].job.as_mut().unwrap().status =
+            UpdateBatchJobStatus::Failed("missing local input".into());
+        let mut other = example_batch(dir.path());
+        let mut row = other.rows.remove(0);
+        row.dlc_id = Some("0100D2C0115B7002".into());
+        row.job.as_mut().unwrap().expected_version = 0;
+        let exact = crate::update_merge::expected_dlc_output(
+            &row.original_path,
+            &row.title_id,
+            row.dlc_id.as_deref().unwrap(),
+            0,
+        )?;
+        row.job.as_mut().unwrap().status = UpdateBatchJobStatus::Merged(exact.clone());
+        dlcs.rows.push(row);
+        assert_eq!(
+            local_merge_predecessors(&dlcs, 0, None, None)?,
+            Some(vec![exact])
+        );
+        assert_eq!(
+            local_merge_predecessors(&dlcs, 1, None, None)?,
+            Some(Vec::new())
+        );
+        Ok(())
     }
 }

@@ -895,6 +895,7 @@ pub(crate) fn cumulative_merge_source(
     let keys = scanner::prod_keys().context("Missing package verification keys")?;
     let work = tempfile::tempdir()?;
     let tool = work.path().join("_external_tool_disabled.exe");
+    let original_stamp = input_stamp(original)?;
     let (base_entries, base, _) = cnmt::discover_game_metadata(
         original,
         &work.path().join("base"),
@@ -903,17 +904,23 @@ pub(crate) fn cumulative_merge_source(
         &control.cancelled,
     )?;
     validate_package_inventory(original, &base_entries, &base, control)?;
-    let mut candidates = vec![(original.to_path_buf(), base.clone())];
+    let mut candidates = vec![(original.to_path_buf(), base)];
+    let mut stamps = vec![original_stamp];
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(original_path.clone());
     for (index, path) in predecessors.iter().enumerate() {
         control.ensure_running()?;
         let canonical = path.canonicalize()?;
         anyhow::ensure!(
             canonical.parent() == Some(parent.as_path())
-                && canonical != original_path
                 && OutputKind::from_path(path)? == OutputKind::from_path(original)?
                 && fs::symlink_metadata(path)?.file_type().is_file(),
             "Invalid previous merge output path"
         );
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let stamp = input_stamp(path)?;
         let (entries, metadata, _) = cnmt::discover_game_metadata(
             path,
             &work.path().join(format!("prior-{index}")),
@@ -921,8 +928,14 @@ pub(crate) fn cumulative_merge_source(
             &keys,
             &control.cancelled,
         )?;
-        ensure_existing_content_preserved(&base, &metadata)?;
+        // An older candidate need not contain a newer selected original.
+        // The final chosen package must dominate *all* actual metadata.
         validate_package_inventory(path, &entries, &metadata, control)?;
+        anyhow::ensure!(
+            input_stamp(path)? == stamp,
+            "Previous publication changed during validation"
+        );
+        stamps.push(stamp);
         candidates.push((path.clone(), metadata));
     }
     for (path, metadata) in &candidates {
@@ -938,6 +951,12 @@ pub(crate) fn cumulative_merge_source(
                 .iter()
                 .all(|(_, prior)| ensure_existing_content_preserved(prior, metadata).is_ok())
         {
+            for stamp in &stamps {
+                anyhow::ensure!(
+                    input_stamp(&stamp.0)? == *stamp,
+                    "Local publication changed during selection"
+                );
+            }
             return Ok(path.clone());
         }
     }
@@ -1028,6 +1047,7 @@ fn merge_verified_package_target_controlled(
                 disabled_tool: &disabled_tool,
                 prod_keys: &prod_keys,
                 control: Some(control),
+                preflight: Some((&prior, &incoming)),
             },
             &mut keys,
             cancelled,

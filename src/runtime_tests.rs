@@ -1798,6 +1798,11 @@ fn seeded_app() -> (NslApp, tempfile::TempDir) {
         "titledb_source".into(),
         serde_json::Value::String("custom".into()),
     );
+    // Release-profile tests must not contact the updater while checking
+    // deterministic library/torrent status bars.
+    config
+        .settings
+        .insert("auto_update_check".into(), "0".into());
     database::save_config(&base.join("config.json"), &config).unwrap();
 
     let app = NslApp::with_base_dir(base).unwrap();

@@ -63,6 +63,9 @@ pub struct GameFile {
     pub has_base: bool,
     /// Only decoded CNMT metadata can authorize a batch merge candidate.
     pub verified_base: bool,
+    /// Per-file native CNMT coverage, NOT the aggregate ownership of the
+    /// entire library family. Used only when choosing a merge source.
+    pub package_versions: Vec<(String, i64)>,
     pub has_update: bool,
     pub update_version: i64,
     pub latest_version: i64,
@@ -505,6 +508,26 @@ impl Database {
                     )
                     && c.title_id.as_deref() == Some(base.as_str())
             });
+            let mut package_versions = std::collections::BTreeMap::<String, i64>::new();
+            for c in &cs {
+                if matches!(c.kind.as_str(), "update" | "dlc")
+                    && matches!(
+                        c.source.as_str(),
+                        "header_cnmt" | "header_native" | "header_native_card"
+                    )
+                {
+                    if let Some(id) = c
+                        .title_id
+                        .as_deref()
+                        .filter(|id| id.len() == 16 && base_tid(id) == base)
+                    {
+                        package_versions
+                            .entry(id.to_ascii_uppercase())
+                            .and_modify(|v| *v = (*v).max(c.version))
+                            .or_insert(c.version);
+                    }
+                }
+            }
             let has_update =
                 cs.iter().any(|c| c.kind == "update") || g.map(|x| x.has_update).unwrap_or(false);
             let update_version = cs
@@ -596,6 +619,7 @@ impl Database {
                 version,
                 has_base,
                 verified_base,
+                package_versions: package_versions.into_iter().collect(),
                 has_update,
                 update_version,
                 latest_version: t.version,

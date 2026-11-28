@@ -217,9 +217,18 @@ pub(crate) fn cumulative_dlc_inputs(
 ///
 /// Paths must exactly match native output_for_dlc() for a job in this batch.
 /// This is deliberately stricter than merely checking the "[NSL DLC]" prefix.
+#[cfg(test)]
 pub(crate) fn consolidate_finished_dlc_outputs(
     base_dir: &Path,
     batch: &mut update_batch::UpdateBatch,
+) -> anyhow::Result<u64> {
+    consolidate_finished_dlc_outputs_protected(base_dir, batch, &HashSet::new())
+}
+
+pub(crate) fn consolidate_finished_dlc_outputs_protected(
+    base_dir: &Path,
+    batch: &mut update_batch::UpdateBatch,
+    protected: &HashSet<PathBuf>,
 ) -> anyhow::Result<u64> {
     if batch.kind != update_batch::BatchKind::Dlc || batch.running {
         return Ok(0);
@@ -295,7 +304,7 @@ pub(crate) fn consolidate_finished_dlc_outputs(
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        if retired.is_empty() {
+        if retired.is_empty() || retired.iter().any(|path| protected.contains(path)) {
             continue;
         }
         let original_parent = identity
@@ -366,6 +375,57 @@ pub(crate) fn consolidate_finished_dlc_outputs(
     Ok(freed)
 }
 
+fn same_base_family(a: &update_batch::UpdateBatchRow, b: &update_batch::UpdateBatchRow) -> bool {
+    a.title_id.eq_ignore_ascii_case(&b.title_id)
+}
+
+/// Shared local merge lineage. The existing session layer still decides
+/// whether two transfer requests can share a transport identity.
+pub(crate) fn local_target_conflict(
+    row: &update_batch::UpdateBatchRow,
+    other: &update_batch::UpdateBatchRow,
+) -> bool {
+    use update_batch::UpdateBatchJobStatus as Status;
+    if !same_base_family(row, other) || row.original_path == other.original_path {
+        return false;
+    }
+    let Some(job) = &other.job else {
+        return false;
+    };
+    if matches!(&job.status, Status::Merged(path)
+        if path == &row.original_path || (path.parent()==row.original_path.parent()
+            && other.original_type.eq_ignore_ascii_case(&row.original_type)))
+    {
+        return false; // Verified in the local cumulative planner, not trusted by name.
+    }
+    job.transfer_finished
+        || matches!(
+            job.status,
+            Status::Queued | Status::Downloading | Status::Verifying
+        )
+}
+
+fn local_lineage_related(
+    candidate: &update_batch::UpdateBatchRow,
+    row: &update_batch::UpdateBatchRow,
+) -> bool {
+    if !same_base_family(candidate, row) {
+        return false;
+    }
+    if candidate.original_path == row.original_path {
+        return true;
+    }
+    // A new audit may use a just-published sibling as its base. Only
+    // completed sibling outputs with the same format can be candidates.
+    // The worker verifies their exact decoded content and parent.
+    candidate.job.as_ref().is_some_and(|job| {
+        matches!(&job.status, update_batch::UpdateBatchJobStatus::Merged(path)
+            if path==&row.original_path ||
+                (path.parent()==row.original_path.parent()
+                    && candidate.original_type.eq_ignore_ascii_case(&row.original_type)))
+    })
+}
+
 /// The existing acquisition queue remains independent. This only plans
 /// local completed-package merges and consumes exact journaled outputs.
 pub(crate) fn local_merge_predecessors(
@@ -376,10 +436,7 @@ pub(crate) fn local_merge_predecessors(
 ) -> anyhow::Result<Option<Vec<PathBuf>>> {
     use update_batch::UpdateBatchJobStatus as Status;
     let row = batch.rows.get(index).context("Missing batch row")?;
-    let related = |candidate: &update_batch::UpdateBatchRow| {
-        candidate.title_id.eq_ignore_ascii_case(&row.title_id)
-            && candidate.original_path == row.original_path
-    };
+    let related = |candidate: &update_batch::UpdateBatchRow| local_lineage_related(candidate, row);
     let expected = |candidate: &update_batch::UpdateBatchRow| -> anyhow::Result<PathBuf> {
         let job = candidate.job.as_ref().context("Missing previous job")?;
         if let Some(id) = &candidate.dlc_id {
@@ -398,6 +455,18 @@ pub(crate) fn local_merge_predecessors(
         }
     };
     let mut paths = Vec::new();
+    let same_kind = same_kind.or_else(|| {
+        batch.rows[..index]
+            .iter()
+            .filter(|candidate| related(candidate))
+            .rev()
+            .find_map(|candidate| {
+                candidate.job.as_ref().and_then(|job| match &job.status {
+                    Status::Merged(path) => Some(path.clone()),
+                    _ => None,
+                })
+            })
+    });
     if let Some(path) = same_kind {
         anyhow::ensure!(
             batch.rows[..index]
@@ -406,7 +475,9 @@ pub(crate) fn local_merge_predecessors(
                 .any(|candidate| expected(candidate).is_ok_and(|exact| exact == path)),
             "Invalid previous DLC output identity"
         );
-        paths.push(path);
+        if path != row.original_path {
+            paths.push(path);
+        }
     }
     if let Some(other) = other {
         let mut latest = None;
@@ -439,7 +510,7 @@ pub(crate) fn local_merge_predecessors(
                     .any(|candidate| expected(candidate).is_ok_and(|exact| exact == path)),
                 "Invalid previous update/DLC output identity"
             );
-            if !paths.contains(&path) {
+            if path != row.original_path && !paths.contains(&path) {
                 paths.push(path);
             }
         }
@@ -456,10 +527,7 @@ fn completed_prior_requirements(
     batch.rows[..index]
         .iter()
         .chain(other.into_iter().flat_map(|batch| &batch.rows))
-        .filter(|prior| {
-            prior.title_id.eq_ignore_ascii_case(&row.title_id)
-                && prior.original_path == row.original_path
-        })
+        .filter(|prior| local_lineage_related(prior, row))
         .filter_map(|prior| {
             let job = prior.job.as_ref()?;
             matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_)).then(|| {
@@ -730,6 +798,57 @@ impl NslApp {
                 " | CNMT 출처 미검증 원본 {withheld}개 (병합 전 검증 필요)"
             ));
         }
+        let mut batch = batch;
+        let active_other: Vec<_> = self
+            .dlc_batch
+            .iter()
+            .flat_map(|other| &other.rows)
+            .filter(|row| {
+                row.job.as_ref().is_some_and(|job| {
+                    matches!(
+                        job.status,
+                        update_batch::UpdateBatchJobStatus::Queued
+                            | update_batch::UpdateBatchJobStatus::Downloading
+                            | update_batch::UpdateBatchJobStatus::Verifying
+                    ) || (job.transfer_finished
+                        && matches!(job.status, update_batch::UpdateBatchJobStatus::Failed(_)))
+                })
+            })
+            .collect();
+        if let Some(old) = self.update_batch.take() {
+            let mut retained: Vec<_> = old
+                .rows
+                .into_iter()
+                .filter(|row| {
+                    row.job.as_ref().is_some_and(|job| {
+                        matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_))
+                    }) && active_other
+                        .iter()
+                        .any(|other| same_base_family(row, other))
+                })
+                .collect();
+            if !retained.is_empty() {
+                // A completed record is a local predecessor, not a new
+                // catalog candidate. Never requeue it during a re-audit.
+                for row in &mut retained {
+                    row.candidates.clear();
+                    row.found = None;
+                    row.checked = false;
+                }
+                batch.rows.retain(|row| {
+                    !retained.iter().any(|old| {
+                        same_base_family(row, old)
+                            && row.dlc_id == old.dlc_id
+                            && old
+                                .job
+                                .as_ref()
+                                .is_some_and(|job| job.expected_version >= row.latest_version)
+                    })
+                });
+                retained.append(&mut batch.rows);
+                batch.rows = retained;
+            }
+        }
         self.update_batch = Some(batch);
     }
 
@@ -938,8 +1057,22 @@ impl NslApp {
             self.persist_batch_jobs();
         }
         if needs_scan {
+            let protected: HashSet<PathBuf> = self
+                .dlc_batch
+                .iter()
+                .flat_map(|other| &other.rows)
+                .flat_map(|row| {
+                    std::iter::once(row.original_path.clone()).chain(row.job.as_ref().and_then(
+                        |job| match &job.status {
+                            update_batch::UpdateBatchJobStatus::Merged(path) => Some(path.clone()),
+                            _ => None,
+                        },
+                    ))
+                })
+                .collect();
             if let Some(batch) = self.update_batch.as_mut() {
-                match consolidate_finished_dlc_outputs(&self.base_dir, batch) {
+                match consolidate_finished_dlc_outputs_protected(&self.base_dir, batch, &protected)
+                {
                     Ok(cleaned) if cleaned > 0 => {
                         // The database may already contain retired paths.
                         // Reconcile scope instead of assuming they are absent.
@@ -1044,23 +1177,6 @@ impl NslApp {
             self.status = "토렌트 엔진을 사용할 수 없습니다".into();
             return;
         };
-        let other_titles = self
-            .dlc_batch
-            .iter()
-            .flat_map(|other| other.rows.iter())
-            .filter(|row| {
-                row.job.as_ref().is_some_and(|job| {
-                    job.transfer_finished
-                        || matches!(
-                            job.status,
-                            update_batch::UpdateBatchJobStatus::Queued
-                                | update_batch::UpdateBatchJobStatus::Downloading
-                                | update_batch::UpdateBatchJobStatus::Verifying
-                        )
-                })
-            })
-            .map(|row| row.title_id.clone())
-            .collect::<HashSet<_>>();
         let other_rows = self.dlc_batch.iter().flat_map(|other| other.rows.iter());
         let Some(batch) = self.update_batch.as_mut() else {
             return;
@@ -1106,8 +1222,9 @@ impl NslApp {
         for mut indices in grouped_batch_downloads(batch) {
             indices.retain(|&index| {
                 let row = &mut batch.rows[index];
-                if other_titles.contains(&row.title_id) {
-                    row.failure = Some("동일 게임의 다른 종류 병합 작업이 있습니다. 완료 후 최신 파일을 다시 대조하세요".into());
+                if self.dlc_batch.iter().flat_map(|other| &other.rows)
+                    .any(|other| local_target_conflict(row, other)) {
+                    row.failure = Some("같은 게임의 다른 원본 파일을 사용하는 병합 작업이 있습니다. 동일한 병합 원본을 선택하세요".into());
                     failed += 1;
                     false
                 } else { true }

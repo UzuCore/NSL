@@ -605,4 +605,34 @@ mod tests {
             Some(vec![exact])
         );
     }
+    #[test]
+    fn stage126_same_game_cross_kind_local_target_is_not_an_exclusive_lock() {
+        use crate::app::update_batch::{local_merge_predecessors, local_target_conflict};
+        let dir = tempfile::tempdir().unwrap();
+        let mut updates = example_batch(dir.path());
+        let mut dlcs = example_batch(dir.path());
+        dlcs.kind = BatchKind::Dlc;
+        dlcs.rows[0].dlc_id = Some("0100D2C0115B7001".into());
+        dlcs.rows[0].job.as_mut().unwrap().expected_version = 0;
+        updates.rows[0].job.as_mut().unwrap().status = UpdateBatchJobStatus::Queued;
+        assert!(!local_target_conflict(&dlcs.rows[0], &updates.rows[0]));
+        assert!(!local_target_conflict(&updates.rows[0], &dlcs.rows[0]));
+        let original = dlcs.rows[0].original_path.clone();
+        dlcs.rows[0].original_path = dir.path().join("different-copy.nsz");
+        assert!(local_target_conflict(&dlcs.rows[0], &updates.rows[0]));
+        let exact = crate::update_merge::expected_update_output(
+            &original,
+            &updates.rows[0].title_id,
+            updates.rows[0].job.as_ref().unwrap().expected_version,
+        )
+        .unwrap();
+        updates.rows[0].job.as_mut().unwrap().status = UpdateBatchJobStatus::Merged(exact.clone());
+        dlcs.rows[0].original_path = exact;
+        assert!(!local_target_conflict(&dlcs.rows[0], &updates.rows[0]));
+        assert_eq!(
+            local_merge_predecessors(&dlcs, 0, None, Some(&updates)).unwrap(),
+            Some(Vec::new()),
+            "the current source already is the predecessor; worker must validate its contents"
+        );
+    }
 }

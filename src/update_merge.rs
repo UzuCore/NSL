@@ -884,11 +884,7 @@ pub(crate) fn cumulative_merge_source(
     required: &[PriorContentRequirement],
     control: &MergeControl,
 ) -> Result<PathBuf> {
-    if predecessors.is_empty() {
-        anyhow::ensure!(
-            required.is_empty(),
-            "Missing verified previous merge result"
-        );
+    if predecessors.is_empty() && required.is_empty() {
         return Ok(original.to_path_buf());
     }
     let parent = original
@@ -899,20 +895,22 @@ pub(crate) fn cumulative_merge_source(
     let keys = scanner::prod_keys().context("Missing package verification keys")?;
     let work = tempfile::tempdir()?;
     let tool = work.path().join("_external_tool_disabled.exe");
-    let (_, base, _) = cnmt::discover_game_metadata(
+    let (base_entries, base, _) = cnmt::discover_game_metadata(
         original,
         &work.path().join("base"),
         &tool,
         &keys,
         &control.cancelled,
     )?;
-    let mut candidates = Vec::new();
+    validate_package_inventory(original, &base_entries, &base, control)?;
+    let mut candidates = vec![(original.to_path_buf(), base.clone())];
     for (index, path) in predecessors.iter().enumerate() {
         control.ensure_running()?;
         let canonical = path.canonicalize()?;
         anyhow::ensure!(
             canonical.parent() == Some(parent.as_path())
                 && canonical != original_path
+                && OutputKind::from_path(path)? == OutputKind::from_path(original)?
                 && fs::symlink_metadata(path)?.file_type().is_file(),
             "Invalid previous merge output path"
         );
@@ -925,7 +923,7 @@ pub(crate) fn cumulative_merge_source(
         )?;
         ensure_existing_content_preserved(&base, &metadata)?;
         validate_package_inventory(path, &entries, &metadata, control)?;
-        candidates.push((path, metadata));
+        candidates.push((path.clone(), metadata));
     }
     for (path, metadata) in &candidates {
         let all_completed = required.iter().all(|(base, dlc, version)| {
@@ -940,7 +938,7 @@ pub(crate) fn cumulative_merge_source(
                 .iter()
                 .all(|(_, prior)| ensure_existing_content_preserved(prior, metadata).is_ok())
         {
-            return Ok((*path).clone());
+            return Ok(path.clone());
         }
     }
     anyhow::bail!("Published update and DLC outputs have diverged; choose one verified cumulative package before continuing")

@@ -1378,6 +1378,17 @@ fn fully_merged_dlc_chain_preserves_only_final_file_and_crash_safe_journal() {
     );
     std::fs::remove_dir(&journal).unwrap();
 
+    let protected = std::collections::HashSet::from([published[0].clone()]);
+    assert_eq!(
+        app::update_batch::consolidate_finished_dlc_outputs_protected(
+            &app.base_dir,
+            &mut batch,
+            &protected
+        )
+        .unwrap(),
+        0
+    );
+    assert!(published.iter().all(|p| p.is_file()));
     assert_eq!(
         app::update_batch::consolidate_finished_dlc_outputs(&app.base_dir, &mut batch).unwrap(),
         2,
@@ -6601,5 +6612,253 @@ fn stage113_isolated_snapshot_startup_and_filter_benchmark() -> anyhow::Result<(
     }
     measurements.sort_by(f64::total_cmp);
     println!("STAGE113_SNAPSHOT_STARTUP rows={} construct_ms={construct:.2} rows_ready_ms={ready:.2} filter_median_ms={:.3} filter_max_ms={:.3}",app.rows.len(),(measurements[9]+measurements[10])/2.0,measurements[19]);
+    Ok(())
+}
+
+#[test]
+fn stage126_prefer_verified_cumulative_physical_base_in_both_batch_kinds() {
+    let (mut app, _dir) = seeded_app();
+    let ctx = run_app_ticks(&mut app, 2);
+    wait_for_rows(&mut app, &ctx);
+    let mut original = app.rows.iter().find(|row| row.has_base).unwrap().clone();
+    original.latest_version = 196608;
+    original.update_version = 65536;
+    original.package_versions.clear();
+    original.missing_dlcs = vec![("0100D2C0115B7003".into(), "New DLC".into())];
+    let mut cumulative = original.clone();
+    cumulative.id += 10000;
+    cumulative.path = app
+        .base_dir
+        .join("verified-cumulative.nsz")
+        .to_string_lossy()
+        .into_owned();
+    cumulative.package_versions = vec![
+        ("0100D2C0115B6800".into(), 65536),
+        ("0100D2C0115B7001".into(), 0),
+    ];
+    let mut unverified = cumulative.clone();
+    unverified.id += 10000;
+    unverified.verified_base = false;
+    unverified.path = app
+        .base_dir
+        .join("unverified-name.nsz")
+        .to_string_lossy()
+        .into_owned();
+    unverified
+        .package_versions
+        .push(("0100D2C0115B7002".into(), 100));
+    let owned = [original, cumulative.clone(), unverified];
+    let updates = update_batch::new_update_batch(&owned, &[], "");
+    let dlcs = update_batch::new_dlc_batch(&owned, &[], "");
+    assert_eq!(updates.rows.len(), 1);
+    assert_eq!(dlcs.rows.len(), 1);
+    assert_eq!(
+        updates.rows[0].original_path,
+        PathBuf::from(&cumulative.path)
+    );
+    assert_eq!(dlcs.rows[0].original_path, PathBuf::from(&cumulative.path));
+    assert!(updates.rows[0].merge_permitted && dlcs.rows[0].merge_permitted);
+}
+
+/// Use already-completed local packages, not any external catalog or
+/// network transfer. Test the real GUI scheduler and durable mixed journal.
+#[test]
+#[ignore = "requires disposable copies of real local Base, Update and DLC"]
+fn stage126_real_mixed_completed_jobs_scheduler() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use update_batch::{BatchKind, UpdateBatchJob, UpdateBatchJobStatus as Status};
+    let root = std::fs::canonicalize(std::env::var("NSL_MIXED_QA_ROOT")?)?;
+    let input = [
+        "NSL_MIXED_QA_BASE",
+        "NSL_MIXED_QA_PATCH",
+        "NSL_MIXED_QA_DLC",
+    ]
+    .iter()
+    .map(|name| -> anyhow::Result<PathBuf> {
+        let path = std::fs::canonicalize(std::env::var(name)?)?;
+        anyhow::ensure!(
+            path.starts_with(&root) && path.is_file(),
+            "QA copies required"
+        );
+        Ok(path)
+    })
+    .collect::<anyhow::Result<Vec<_>>>()?;
+    let base_id = std::env::var("NSL_MIXED_QA_ID")?;
+    let dlc_id = std::env::var("NSL_MIXED_QA_DLC_ID")?;
+    let version = std::env::var("NSL_MIXED_QA_VERSION")?.parse::<i64>()?;
+    let dlc_version = std::env::var("NSL_MIXED_QA_DLC_VERSION")?.parse::<i64>()?;
+    let installed = std::env::var("NSL_MIXED_QA_INSTALLED")?.parse::<i64>()?;
+    let (mut app, _dir) = seeded_app();
+    app.torrent_engine = None;
+    let ctx = run_app_ticks(&mut app, 2);
+    wait_for_rows(&mut app, &ctx);
+    let template = app
+        .rows
+        .iter()
+        .find(|r| r.has_base)
+        .context("fixture base missing")?
+        .clone();
+    for dlc_first in [false, true] {
+        let private = tempfile::Builder::new()
+            .prefix("nsl-mixed-local-")
+            .tempdir_in(&root)?;
+        let original = private.path().join("base.nsz");
+        std::fs::copy(&input[0], &original)?;
+        let mut game = template.clone();
+        game.title_id = base_id.clone();
+        game.path = original.to_string_lossy().into_owned();
+        game.file_type = "nsz".into();
+        game.version = 0;
+        game.update_version = installed;
+        game.latest_version = version;
+        game.package_versions.clear();
+        game.missing_dlcs = vec![(dlc_id.clone(), "Local DLC".into())];
+        let mut updates = update_batch::new_update_batch(std::slice::from_ref(&game), &[], "");
+        let mut dlcs = update_batch::new_dlc_batch(std::slice::from_ref(&game), &[], "");
+        anyhow::ensure!(updates.rows.len() == 1 && dlcs.rows.len() == 1);
+        for (batch, source, expected, finished, label) in [
+            (&mut updates, &input[1], version, !dlc_first, "update"),
+            (&mut dlcs, &input[2], dlc_version, true, "dlc"),
+        ] {
+            batch.running = false;
+            let folder = app
+                .base_dir
+                .join("downloads")
+                .join(format!("mixed-local-{dlc_first}-{label}"));
+            std::fs::create_dir_all(&folder)?;
+            let patch = folder.join(format!(
+                "patch.{}",
+                source
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .context("missing extension")?
+            ));
+            std::fs::copy(source, &patch)?;
+            batch.rows[0].job = Some(UpdateBatchJob {
+                key: format!("local-{dlc_first}-{label}"),
+                directory: folder,
+                output: patch.clone(),
+                expected_version: expected,
+                expected_file_size: std::fs::metadata(&patch)?.len(),
+                original_size: std::fs::metadata(&original)?.len(),
+                transfer_finished: finished,
+                recovering_since: None,
+                status: Status::Queued,
+                verifying: None,
+                merge_control: None,
+            });
+            update_manifest::save(&app.base_dir, batch)?;
+        }
+        let (u, d) = update_manifest::load_all(&app.base_dir)?;
+        app.update_batch = u;
+        app.dlc_batch = d;
+        // For the reverse-order case, expose completion only after the DLC
+        // is published. Both jobs are retained in the same durable journal.
+        let started = std::time::Instant::now();
+        let mut order = Vec::new();
+        let mut update_output = None;
+        let mut dlc_output = None;
+        loop {
+            app.poll_missing_update_audit(&ctx);
+            let u = app.update_batch.as_ref().unwrap().rows[0]
+                .job
+                .as_ref()
+                .unwrap();
+            let d = app.dlc_batch.as_ref().unwrap().rows[0]
+                .job
+                .as_ref()
+                .unwrap();
+            anyhow::ensure!(
+                [u, d].iter().filter(|job| job.verifying.is_some()).count() <= 1,
+                "concurrent merge workers"
+            );
+            for (kind, job, out) in [
+                (BatchKind::Update, u, &mut update_output),
+                (BatchKind::Dlc, d, &mut dlc_output),
+            ] {
+                match &job.status {
+                    Status::Failed(reason) => anyhow::bail!("{kind:?}: {reason}"),
+                    Status::Merged(path) if out.is_none() => {
+                        *out = Some(path.clone());
+                        order.push(kind);
+                    }
+                    _ => {}
+                }
+            }
+            if dlc_first && dlc_output.is_some() && !u.transfer_finished {
+                let job = app.update_batch.as_mut().unwrap().rows[0]
+                    .job
+                    .as_mut()
+                    .unwrap();
+                job.transfer_finished = true;
+                job.recovering_since = None;
+                job.status = Status::Queued;
+                update_manifest::save(&app.base_dir, app.update_batch.as_ref().unwrap())?;
+                let (u, d) = update_manifest::load_all(&app.base_dir)?;
+                app.update_batch = u;
+                app.dlc_batch = d;
+            }
+            if update_output.is_some() && dlc_output.is_some() {
+                break;
+            }
+            anyhow::ensure!(
+                started.elapsed().as_secs() < 240,
+                "mixed local scheduler timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let update_output = update_output.unwrap();
+        let dlc_output = dlc_output.unwrap();
+        let expected = if dlc_first {
+            &update_output
+        } else {
+            &dlc_output
+        };
+        assert_eq!(
+            order,
+            if dlc_first {
+                vec![BatchKind::Dlc, BatchKind::Update]
+            } else {
+                vec![BatchKind::Update, BatchKind::Dlc]
+            }
+        );
+        let required = vec![
+            (base_id.clone(), None, version),
+            (base_id.clone(), Some(dlc_id.clone()), dlc_version),
+        ];
+        let result = update_merge::cumulative_merge_source(
+            &original,
+            &[update_output.clone(), dlc_output.clone()],
+            &required,
+            &update_merge::MergeControl::default(),
+        )?;
+        anyhow::ensure!(&result == expected, "latest result is not cumulative");
+        let (u, d) = update_manifest::load_all(&app.base_dir)?;
+        assert_eq!(
+            u.unwrap().rows[0].job.as_ref().unwrap().status,
+            Status::Merged(update_output)
+        );
+        assert_eq!(
+            d.unwrap().rows[0].job.as_ref().unwrap().status,
+            Status::Merged(dlc_output)
+        );
+        anyhow::ensure!(original.is_file(), "original was removed");
+        println!(
+            "STAGE126_MIXED_SCHEDULER_PASS dlc_first={dlc_first} final_bytes={} elapsed_s={:.3}",
+            std::fs::metadata(&result)?.len(),
+            started.elapsed().as_secs_f64()
+        );
+        app.batch_index_paths.clear();
+        app.batch_rescan_pending = false;
+        // Remove only the two completed local-QA download copies in our
+        // seeded temporary app; do not remove anything in the user library.
+        for label in ["update", "dlc"] {
+            std::fs::remove_dir_all(
+                app.base_dir
+                    .join("downloads")
+                    .join(format!("mixed-local-{dlc_first}-{label}")),
+            )?;
+        }
+    }
     Ok(())
 }

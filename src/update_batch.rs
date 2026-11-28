@@ -141,6 +141,57 @@ fn preferred_release_score(item: &catalog::CatalogItem, game: &str) -> (u8, u8, 
     )
 }
 
+/// Both kinds must use the same physical base, not merely a title-family
+/// aggregate. Prefer a verified cumulative package over an older base.
+/// If no copy contains every known local patch, retain the existing
+/// stable base choice. Local lineage validation must reject a divergent
+/// completed branch; it never deletes the user's independent originals.
+fn preferred_local_bases(owned: &[library::GameFile]) -> Vec<(&library::GameFile, bool)> {
+    use std::collections::{BTreeMap, HashMap};
+    let mut by_id = HashMap::<String, usize>::new();
+    let mut groups: Vec<Vec<&library::GameFile>> = Vec::new();
+    for row in owned.iter().filter(|row| row.has_base) {
+        let id = row.title_id.to_ascii_uppercase();
+        let index = *by_id.entry(id).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(row);
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            let verified: Vec<_> = group.iter().copied().filter(|r| r.verified_base).collect();
+            if verified.is_empty() {
+                return (group[0], false);
+            }
+            if verified.len() == 1 {
+                return (verified[0], true);
+            }
+            let mut coverage = BTreeMap::<&str, i64>::new();
+            for row in &verified {
+                for (id, version) in &row.package_versions {
+                    coverage
+                        .entry(id)
+                        .and_modify(|v| *v = (*v).max(*version))
+                        .or_insert(*version);
+                }
+            }
+            let complete = verified.iter().copied().find(|row| {
+                let own: BTreeMap<_, _> = row
+                    .package_versions
+                    .iter()
+                    .map(|(id, v)| (id.as_str(), *v))
+                    .collect();
+                coverage
+                    .iter()
+                    .all(|(id, version)| own.get(id).is_some_and(|v| v >= version))
+            });
+            complete.map_or((verified[0], true), |row| (row, true))
+        })
+        .collect()
+}
+
 pub(crate) fn new_update_batch(
     owned: &[library::GameFile],
     catalog_items: &[catalog::CatalogItem],
@@ -157,11 +208,22 @@ pub(crate) fn new_update_batch(
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     let mut pending_catalog_hints = HashMap::new();
-    for row in owned
-        .iter()
-        .filter(|row| row.verified_base)
-        .chain(owned.iter().filter(|row| !row.verified_base))
-    {
+    // Keep display-only hints for each unverified local copy, even when a
+    // different, verified physical copy is chosen as the merge target.
+    for row in owned.iter().filter(|r| r.has_base && !r.verified_base) {
+        if row.latest_version > row.version.max(row.update_version)
+            && !excluded
+                .split([',', '\n', ';'])
+                .any(|id| id.trim().eq_ignore_ascii_case(&row.title_id))
+            && row.title_id.len() == 16
+            && u64::from_str_radix(&row.title_id, 16).is_ok_and(|id| id & 0x1fff == 0)
+        {
+            if let Some(indices) = by_id.get(&row.title_id.to_ascii_uppercase()) {
+                pending_catalog_hints.insert(row.id, indices.len());
+            }
+        }
+    }
+    for (row, merge_permitted) in preferred_local_bases(owned) {
         let valid_base = row.title_id.len() == 16
             && row.title_id.bytes().all(|byte| byte.is_ascii_hexdigit())
             && u64::from_str_radix(&row.title_id, 16)
@@ -198,7 +260,7 @@ pub(crate) fn new_update_batch(
         candidates.truncate(MAX_RELEASES_PER_GAME);
         rows.push(UpdateBatchRow {
             library_id: row.id,
-            merge_permitted: row.verified_base,
+            merge_permitted,
             title_id: row.title_id.to_ascii_uppercase(),
             dlc_id: None,
             name: row.title_name.clone(),
@@ -246,15 +308,33 @@ pub(crate) fn new_dlc_batch(
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     let mut pending_catalog_hints = HashMap::new();
-    for game in owned
-        .iter()
-        .filter(|row| row.has_base && row.verified_base)
-        .chain(
-            owned
-                .iter()
-                .filter(|row| row.has_base && !row.verified_base),
-        )
-    {
+    for game in owned.iter().filter(|r| r.has_base && !r.verified_base) {
+        let base = game.title_id.to_ascii_uppercase();
+        let Ok(base_num) = u64::from_str_radix(&base, 16) else {
+            continue;
+        };
+        if base.len() != 16 || base_num & 0x1fff != 0 || !by_base.contains_key(&base) {
+            continue;
+        }
+        let unique = game
+            .missing_dlcs
+            .iter()
+            .filter_map(|(id, _)| {
+                let n = u64::from_str_radix(id, 16).ok()?;
+                (id.len() == 16
+                    && n & !0x1fff == base_num
+                    && n & 0x1fff >= 0x1000
+                    && !excluded
+                        .split([',', '\n', ';'])
+                        .any(|part| part.trim().eq_ignore_ascii_case(id)))
+                .then_some(n)
+            })
+            .collect::<std::collections::HashSet<_>>();
+        if !unique.is_empty() {
+            pending_catalog_hints.insert(game.id, unique.len());
+        }
+    }
+    for (game, merge_permitted) in preferred_local_bases(owned) {
         let base = game.title_id.to_ascii_uppercase();
         let Ok(base_num) = u64::from_str_radix(&base, 16) else {
             continue;
@@ -276,12 +356,8 @@ pub(crate) fn new_dlc_batch(
                 continue;
             }
             let mut candidates = by_base.get(&base).cloned().unwrap_or_default();
-            if !game.verified_base {
-                if candidates.is_empty() {
-                    continue;
-                }
-                // Counts pending DLC IDs for this game, not its releases.
-                *pending_catalog_hints.entry(game.id).or_insert(0) += 1;
+            if !game.verified_base && candidates.is_empty() {
+                continue;
             }
             candidates.sort_by(|&a, &b| {
                 let rank = |item: &catalog::CatalogItem| {
@@ -299,7 +375,7 @@ pub(crate) fn new_dlc_batch(
             candidates.truncate(MAX_RELEASES_PER_DLC);
             rows.push(UpdateBatchRow {
                 library_id: game.id,
-                merge_permitted: game.verified_base,
+                merge_permitted,
                 title_id: base.clone(),
                 dlc_id: Some(id),
                 name: format!("{} · {}", game.title_name, name),

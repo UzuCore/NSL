@@ -131,6 +131,13 @@ impl NslApp {
                 |progress| ProgressView::from_task(progress.snapshot()),
             ));
         }
+        if let Some(group) = &self.local_merge_group {
+            views.push(if group.control.is_cancel_requested() {
+                ProgressView::busy("로컬 통합 병합 중단 처리 중")
+            } else {
+                ProgressView::from_task(group.control.progress.snapshot())
+            });
+        }
         for batch in self.update_batch.iter().chain(self.dlc_batch.iter()) {
             if batch.running {
                 let (done, total) = batch.progress();

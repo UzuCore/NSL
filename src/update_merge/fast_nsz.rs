@@ -40,18 +40,30 @@ struct Candidate {
 struct IndexedSource {
     path: PathBuf,
     index: Pfs0Index,
+    names: std::collections::HashMap<String, usize>,
 }
 
 impl IndexedSource {
     fn open(path: &Path) -> Result<Self> {
+        let index = Pfs0Index::parse(path)?;
+        let mut names = std::collections::HashMap::with_capacity(index.entries.len());
+        for (i, entry) in index.entries.iter().enumerate() {
+            ensure!(
+                names.insert(entry.name.to_ascii_lowercase(), i).is_none(),
+                "Ambiguous NSZ source entry"
+            );
+        }
         Ok(Self {
             path: path.to_path_buf(),
-            index: Pfs0Index::parse(path)?,
+            index,
+            names,
         })
     }
 
     fn exact(&self, name: &str) -> Option<&Pfs0Entry> {
-        self.index.entry(name)
+        self.names
+            .get(&name.to_ascii_lowercase())
+            .map(|&i| &self.index.entries[i])
     }
 
     fn content(&self, name: &str) -> Option<&Pfs0Entry> {
@@ -184,8 +196,23 @@ fn compose_nsz(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<usize> {
-    let metadata = [base, patch_raw];
-    let content = [base, patch_compressed];
+    compose_nsz_many(
+        candidates,
+        &[base, patch_raw],
+        &[base, patch_compressed],
+        output,
+        cancel,
+    )
+}
+
+fn compose_nsz_many(
+    candidates: &[Candidate],
+    metadata: &[&IndexedSource],
+    content: &[&IndexedSource],
+    output: &Path,
+    cancel: &AtomicBool,
+) -> Result<usize> {
+    ensure!(metadata.len() == content.len() && !metadata.is_empty());
     let mut files = Vec::<(String, Pfs0Source)>::new();
     let mut seen = HashSet::new();
     let mut ncz_count = 0usize;
@@ -213,17 +240,9 @@ fn compose_nsz(
             }
             let wanted = format!("{}.nca", part.nca_id);
             let preferred = item.source;
-            let other = 1 - preferred;
-            ensure!(
-                add_entry(
-                    &mut files,
-                    &mut seen,
-                    &wanted,
-                    &[content[preferred], content[other]],
-                    true,
-                )?,
-                "병합 필수 콘텐츠 누락: {wanted}"
-            );
+            let found = add_entry(&mut files, &mut seen, &wanted, &[content[preferred]], true)?
+                || add_entry(&mut files, &mut seen, &wanted, content, true)?;
+            ensure!(found, "병합 필수 콘텐츠 누락: {wanted}");
         }
         let prefix = item.cnmt.title_id.to_ascii_lowercase();
         for entry in &metadata[item.source].index.entries {
@@ -425,6 +444,139 @@ pub(super) fn try_merge_nsz_fast(
         cancel,
     )?;
     ensure!(count > 0, "최종 NSZ에 NCZ 압축 엔트리가 없습니다");
+    Ok(Some(output))
+}
+
+pub(super) fn compose_local_group(
+    original: &Path,
+    inputs: &[super::LocalPatchInput],
+    original_cnmts: &[CnmtInfo],
+    patch_cnmts: &[Vec<CnmtInfo>],
+    work: &Path,
+    keys: &mut KeySet,
+    control: &MergeControl,
+) -> Result<Option<PathBuf>> {
+    let cancel = &control.cancelled;
+    let base = IndexedSource::open(original)?;
+    let supported = |source: &IndexedSource, compressed: bool| {
+        !source
+            .index
+            .entries
+            .iter()
+            .any(|e| e.name.to_ascii_lowercase().ends_with(".cnmt.ncz"))
+            && (!compressed
+                || source
+                    .index
+                    .entries
+                    .iter()
+                    .any(|e| e.name.to_ascii_lowercase().ends_with(".ncz")))
+    };
+    if !supported(&base, true) {
+        return Ok(None);
+    }
+    let raw = inputs
+        .iter()
+        .map(|input| IndexedSource::open(&input.path))
+        .collect::<Result<Vec<_>>>()?;
+    for (input, source) in inputs.iter().zip(&raw) {
+        let compressed = input
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nsz"));
+        if !supported(source, compressed) {
+            return Ok(None);
+        }
+    }
+    let mut by_title = BTreeMap::<String, Candidate>::new();
+    for (source, cnmts) in std::iter::once(original_cnmts)
+        .chain(patch_cnmts.iter().map(Vec::as_slice))
+        .enumerate()
+    {
+        for cnmt in cnmts {
+            if !matches!(
+                cnmt.meta_type,
+                ContentMetaType::Base | ContentMetaType::Update | ContentMetaType::Dlc
+            ) {
+                continue;
+            }
+            let id = cnmt.title_id.to_ascii_uppercase();
+            if by_title
+                .get(&id)
+                .is_none_or(|previous| previous.cnmt.version < cnmt.version)
+            {
+                by_title.insert(
+                    id,
+                    Candidate {
+                        source,
+                        cnmt: cnmt.clone(),
+                    },
+                );
+            }
+        }
+    }
+    let candidates = by_title.into_values().collect::<Vec<_>>();
+    let selected = candidates
+        .iter()
+        .map(|c| c.cnmt.clone())
+        .collect::<Vec<_>>();
+    // A shared logical ID must not claim different payload identities.
+    let mut declared = std::collections::HashMap::new();
+    for entry in selected
+        .iter()
+        .flat_map(|c| &c.contents)
+        .filter(|c| c.content_type != 6)
+    {
+        let value = (entry.hash, entry.size, entry.content_type);
+        if let Some(previous) = declared.insert(entry.nca_id.to_ascii_lowercase(), value) {
+            ensure!(
+                previous == value,
+                "Conflicting shared local content identity"
+            );
+        }
+    }
+    ensure_existing_content_preserved(original_cnmts, &selected)?;
+    for cnmts in patch_cnmts {
+        ensure_existing_content_preserved(cnmts, &selected)?;
+    }
+    let mut compressed = Vec::with_capacity(inputs.len());
+    for (i, input) in inputs.iter().enumerate() {
+        control.ensure_running()?;
+        if input
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nsz"))
+        {
+            compressed.push(None);
+        } else {
+            control.measured_stage(&format!(
+                "NSZ local group compression {}/{}",
+                i + 1,
+                inputs.len()
+            ));
+            let target = work.join(format!("group-patch-{i}.nsz"));
+            compress::compress_nsp(
+                &input.path,
+                &target,
+                keys,
+                &compression_options(),
+                cancel,
+                &mut |fraction| control.fraction(fraction),
+                &mut |_| {},
+            )?;
+            compressed.push(Some(IndexedSource::open(&target)?));
+        }
+    }
+    let metadata = std::iter::once(&base).chain(raw.iter()).collect::<Vec<_>>();
+    let content = std::iter::once(&base)
+        .chain(
+            raw.iter()
+                .zip(&compressed)
+                .map(|(r, c)| c.as_ref().unwrap_or(r)),
+        )
+        .collect::<Vec<_>>();
+    control.stage("NSZ local group single stream assembly");
+    let output = work.join("group-merged.nsz");
+    compose_nsz_many(&candidates, &metadata, &content, &output, cancel)?;
     Ok(Some(output))
 }
 
@@ -831,6 +983,64 @@ mod tests {
         )
         .is_err());
         ensure!(!output.exists(), "cancel published output");
+        Ok(())
+    }
+    #[test]
+    fn stage159_synthetic_three_source_assembly_reuses_each_payload_once() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ids = ["0100111122220000", "0100111122221001", "0100111122221002"];
+        let ncas = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cccccccccccccccccccccccccccccccc",
+        ];
+        let mut sources = Vec::new();
+        let mut candidates = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..3 {
+            let payload = temp.path().join(format!("payload-{i}.bin"));
+            let metadata = temp.path().join(format!("meta-{i}.bin"));
+            let compressed = valid_ncz(format!("synthetic local fixture {i}").as_bytes())?;
+            let meta = format!("synthetic meta {i}").into_bytes();
+            std::fs::write(&payload, &compressed)?;
+            std::fs::write(&metadata, &meta)?;
+            let path = temp.path().join(format!("source-{i}.nsz"));
+            let pn = format!("{}.ncz", ncas[i]);
+            let mn = format!("{}.cnmt.nca", ids[i]);
+            build_from_paths(&[(pn.clone(), payload), (mn.clone(), metadata)], &path)?;
+            sources.push(IndexedSource::open(&path)?);
+            expected.push((pn, compressed));
+            expected.push((mn, meta));
+            candidates.push(fake_cnmt(i, ids[i], ncas[i], 0));
+        }
+        let sources = sources.iter().collect::<Vec<_>>();
+        let output = temp.path().join("result.nsz");
+        assert_eq!(
+            compose_nsz_many(
+                &candidates,
+                &sources,
+                &sources,
+                &output,
+                &AtomicBool::new(false)
+            )?,
+            3
+        );
+        let index = Pfs0Index::parse(&output)?;
+        assert_eq!(index.entries.len(), 6);
+        for (name, data) in expected {
+            let entry = index.entry(&name).context("missing local payload")?;
+            assert_eq!(index.read_entry(&output, entry)?, data);
+        }
+        let cancelled = temp.path().join("cancelled.nsz");
+        assert!(compose_nsz_many(
+            &candidates,
+            &sources,
+            &sources,
+            &cancelled,
+            &AtomicBool::new(true)
+        )
+        .is_err());
+        assert!(!cancelled.exists());
         Ok(())
     }
 }

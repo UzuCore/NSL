@@ -89,6 +89,8 @@ impl NslApp {
             batch_index_paths: HashSet::new(),
             batch_journal_dirty: false,
             batch_journal_retry_at: None,
+            local_merge_group: None,
+            local_merge_group_excluded: HashSet::new(),
             scan_is_publication_index: false,
             scan_cancel: None,
             scan_progress: None,

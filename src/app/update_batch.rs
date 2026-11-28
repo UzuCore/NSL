@@ -642,7 +642,257 @@ fn spawn_batch_merge(
     });
 }
 
+/// One native worker may consume several already completed local inputs.
+/// The member list is tied to the original batch kind and row index; the
+/// audit toolbar refuses replacement while any of these rows is Verifying.
+pub(crate) struct LocalMergeGroup {
+    identity: (String, PathBuf),
+    members: Vec<(update_batch::BatchKind, usize)>,
+    pub(crate) control: Arc<update_merge::MergeControl>,
+    result: mpsc::Receiver<Result<Option<PathBuf>, String>>,
+}
+
+#[derive(Clone)]
+struct LocalGroupInput {
+    patch: update_merge::LocalPatchInput,
+    directory: PathBuf,
+    size: u64,
+    original_size: u64,
+}
+
 impl NslApp {
+    fn poll_local_merge_group(&mut self, ctx: &egui::Context) {
+        let Some(group) = self.local_merge_group.as_ref() else {
+            return;
+        };
+        let result = match group.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("Local group worker disconnected".into()),
+        };
+        let group = self.local_merge_group.take().unwrap();
+        let cancelled = group.control.is_cancel_requested();
+        let output = result.as_ref().ok().and_then(|r| r.as_ref()).cloned();
+        let fallback = output.is_none() && !cancelled;
+        if fallback {
+            // Avoid a repeat loop on unsupported layouts or one invalid
+            // member. Individual validation can still progress other rows.
+            self.local_merge_group_excluded
+                .insert(group.identity.clone());
+        }
+        for (kind, index) in &group.members {
+            let batch = if *kind == update_batch::BatchKind::Update {
+                &mut self.update_batch
+            } else {
+                &mut self.dlc_batch
+            };
+            if let Some(job) = batch
+                .as_mut()
+                .and_then(|b| b.rows.get_mut(*index))
+                .and_then(|row| row.job.as_mut())
+            {
+                job.merge_control = None;
+                job.status = if let Some(path) = &output {
+                    update_batch::UpdateBatchJobStatus::Merged(path.clone())
+                } else if cancelled {
+                    update_batch::UpdateBatchJobStatus::Failed(
+                        "로컬 통합 병합 중단 · 개별 재시도 가능".into(),
+                    )
+                } else {
+                    update_batch::UpdateBatchJobStatus::Queued
+                };
+            }
+        }
+        if let Some(path) = output {
+            self.batch_index_paths.insert(path);
+            self.status = format!(
+                "로컬 통합 병합 완료 · {}개 콘텐츠, 결과 파일 1개",
+                group.members.len()
+            );
+        } else if fallback {
+            self.status = "로컬 통합 병합을 지원하지 않는 입력 · 개별 병합으로 전환".into();
+            if let Err(error) = result {
+                let _ = self
+                    .log_sender
+                    .send(format!("ℹ 로컬 통합 병합 개별 처리 전환: {error}"));
+            }
+        } else {
+            self.status = "로컬 통합 병합 중단 완료 · 원본 보존".into();
+        }
+        self.persist_batch_jobs();
+        let _ = self.log_sender.send(self.status.clone());
+    }
+
+    fn try_start_local_merge_group(&mut self) {
+        use update_batch::{BatchKind, UpdateBatchJobStatus as Status};
+        if self.local_merge_group.is_some() || self.batch_journal_dirty {
+            return;
+        }
+        let batches = self.update_batch.iter().chain(self.dlc_batch.iter());
+        if batches
+            .clone()
+            .flat_map(|batch| &batch.rows)
+            .any(|row| row.job.as_ref().is_some_and(|job| job.verifying.is_some()))
+        {
+            return;
+        }
+        // At least two ready DLCs are required to avoid changing the normal
+        // low-latency single-patch route. An already ready update may join.
+        // Use only completed files with an identical physical source path.
+        type Member<'a> = (BatchKind, usize, &'a update_batch::UpdateBatchRow);
+        let mut groups = std::collections::BTreeMap::<(String, PathBuf), Vec<Member<'_>>>::new();
+        for batch in batches.filter(|b| !b.running) {
+            for (index, row) in batch.rows.iter().enumerate() {
+                let Some(job) = &row.job else {
+                    continue;
+                };
+                if row.original_type.eq_ignore_ascii_case("nsz")
+                    && job.transfer_finished
+                    && matches!(job.status, Status::Queued | Status::Downloading)
+                    && job.merge_control.is_none()
+                    && job.expected_file_size > 0
+                    && job.original_size > 0
+                {
+                    let identity = (row.title_id.to_ascii_uppercase(), row.original_path.clone());
+                    if !self.local_merge_group_excluded.contains(&identity) {
+                        let group = groups.entry(identity).or_default();
+                        if group.len() < update_merge::MAX_LOCAL_GROUP {
+                            group.push((batch.kind, index, row));
+                        }
+                    }
+                }
+            }
+        }
+        let Some(((base_id, original), members)) = groups.into_iter().find(|(_, rows)| {
+            rows.iter()
+                .filter(|(kind, _, _)| *kind == BatchKind::Dlc)
+                .count()
+                >= 2
+        }) else {
+            return;
+        };
+        let members = members
+            .into_iter()
+            .take(update_merge::MAX_LOCAL_GROUP)
+            .collect::<Vec<_>>();
+        if members
+            .iter()
+            .filter(|(kind, _, _)| *kind == BatchKind::Dlc)
+            .count()
+            < 2
+        {
+            return;
+        }
+        // A ready update is first, otherwise use the first ready DLC.
+        let (kind, index, _) = members[0];
+        let (batch, other) = if kind == BatchKind::Update {
+            (&self.update_batch, &self.dlc_batch)
+        } else {
+            (&self.dlc_batch, &self.update_batch)
+        };
+        let Some(batch) = batch.as_ref() else {
+            return;
+        };
+        let Ok(Some(predecessors)) = local_merge_predecessors(batch, index, None, other.as_ref())
+        else {
+            return;
+        };
+        let required = completed_prior_requirements(batch, index, other.as_ref());
+        let mut inputs = Vec::with_capacity(members.len());
+        let mut ids = HashSet::new();
+        let mut paths = HashSet::new();
+        for (_, _, row) in &members {
+            let job = row.job.as_ref().unwrap();
+            if !ids.insert(row.dlc_id.as_ref().map(|id| id.to_ascii_uppercase()))
+                || !paths.insert(job.output.clone())
+            {
+                return;
+            }
+            if row.dlc_id.is_none() && job.expected_version <= row.installed_version {
+                return;
+            }
+            inputs.push(LocalGroupInput {
+                patch: update_merge::LocalPatchInput {
+                    path: job.output.clone(),
+                    dlc_id: row.dlc_id.clone(),
+                    version: job.expected_version,
+                },
+                directory: job.directory.clone(),
+                size: job.expected_file_size,
+                original_size: job.original_size,
+            });
+        }
+        let members = members
+            .into_iter()
+            .map(|(kind, index, _)| (kind, index))
+            .collect::<Vec<_>>();
+        // The durable record must describe every ready input before launching
+        // a group worker. No new transport/session is created here.
+        if !self.persist_batch_jobs() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let control = Arc::new(update_merge::MergeControl::default());
+        control.stage("로컬 업데이트·DLC 통합 병합 준비");
+        for (kind, index) in &members {
+            let batch = if *kind == BatchKind::Update {
+                &mut self.update_batch
+            } else {
+                &mut self.dlc_batch
+            };
+            let job = batch.as_mut().unwrap().rows[*index].job.as_mut().unwrap();
+            job.status = Status::Verifying;
+            job.merge_control = Some(Arc::clone(&control));
+        }
+        let base_dir = self.base_dir.clone();
+        let worker_control = Arc::clone(&control);
+        self.local_merge_group = Some(LocalMergeGroup {
+            identity: (base_id.clone(), original.clone()),
+            members,
+            control,
+            result: rx,
+        });
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<Option<PathBuf>> {
+                worker_control.ensure_running()?;
+                let source = update_merge::cumulative_merge_source(
+                    &original,
+                    &predecessors,
+                    &required,
+                    &worker_control,
+                )?;
+                let source_canonical = source.canonicalize()?;
+                let original_len = std::fs::metadata(&original)?.len();
+                let root = base_dir.join("downloads").canonicalize()?;
+                for input in &inputs {
+                    let folder = input.directory.canonicalize()?;
+                    let canonical = input.patch.path.canonicalize()?;
+                    anyhow::ensure!(
+                        input.original_size == original_len
+                            && folder.parent() == Some(root.as_path())
+                            && canonical.starts_with(&folder)
+                            && canonical != source_canonical
+                            && std::fs::symlink_metadata(&input.patch.path)?
+                                .file_type()
+                                .is_file()
+                            && std::fs::metadata(&input.patch.path)?.len() == input.size,
+                        "Invalid completed local group input"
+                    );
+                }
+                let patches = inputs
+                    .into_iter()
+                    .map(|input| input.patch)
+                    .collect::<Vec<_>>();
+                update_merge::merge_local_nsz_group(&source, &base_id, &patches, &worker_control)
+            })()
+            .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
     pub(crate) fn batch_for_visible_tab(&self) -> Option<&update_batch::UpdateBatch> {
         if self.folder_filter == "MISSING_DLCS" {
             self.dlc_batch.as_ref()
@@ -669,6 +919,8 @@ impl NslApp {
     }
 
     pub(crate) fn poll_missing_update_audit(&mut self, ctx: &egui::Context) {
+        self.poll_local_merge_group(ctx);
+        self.try_start_local_merge_group();
         self.poll_missing_update_audit_active(ctx);
         self.with_dlc_batch(|app| app.poll_missing_update_audit_active(ctx));
     }
@@ -1089,7 +1341,8 @@ impl NslApp {
             .chain(self.dlc_batch.iter().flat_map(|other| other.rows.iter()))
             .filter(|row| row.job.as_ref().is_some_and(|job| job.verifying.is_some()))
             .count();
-        let mut available = MAX_PARALLEL_UPDATE_MERGES.saturating_sub(active_merges);
+        let mut available = MAX_PARALLEL_UPDATE_MERGES
+            .saturating_sub(active_merges + usize::from(self.local_merge_group.is_some()));
         // A corrupt/locked journal may not admit a second local merge.
         // Persist completion before the next worker consumes its output.
         if changed || (available > 0 && !verify_rows.is_empty()) || self.batch_journal_dirty {
@@ -1582,10 +1835,7 @@ impl NslApp {
                     .rows
                     .iter()
                     .filter_map(|row| row.job.as_ref())
-                    .find_map(|job| {
-                        job.verifying.as_ref()?;
-                        job.merge_control.as_ref()
-                    })
+                    .find_map(|job| job.merge_control.as_ref())
                 {
                     cancel_merge = ui
                         .add_enabled(
@@ -1641,10 +1891,8 @@ impl NslApp {
         if cancel_merge {
             if let Some(batch) = self.update_batch.as_ref() {
                 for job in batch.rows.iter().filter_map(|row| row.job.as_ref()) {
-                    if job.verifying.is_some() {
-                        if let Some(control) = &job.merge_control {
-                            control.request_cancel();
-                        }
+                    if let Some(control) = &job.merge_control {
+                        control.request_cancel();
                     }
                 }
             }

@@ -7065,3 +7065,197 @@ fn stage139_real_mixed_partial_failure_recovery() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Same local fixtures as Stage139, all valid. One worker should publish
+/// exactly one cumulative package, then recover it after a simulated crash.
+#[test]
+#[ignore = "requires private local package copies"]
+fn stage160_real_local_group_single_publication_and_recovery() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use update_batch::{UpdateBatchJob, UpdateBatchJobStatus as Status};
+    let root = std::fs::canonicalize(std::env::var("NSL_MIXED_QA_ROOT")?)?;
+    let input = [
+        "NSL_MIXED_QA_BASE",
+        "NSL_MIXED_QA_PATCH",
+        "NSL_MIXED_QA_DLC",
+        "NSL_MIXED_QA_DLC2",
+    ]
+    .iter()
+    .map(|key| -> anyhow::Result<PathBuf> {
+        let p = std::fs::canonicalize(std::env::var(key)?)?;
+        anyhow::ensure!(p.starts_with(&root) && p.is_file(), "QA copies required");
+        Ok(p)
+    })
+    .collect::<anyhow::Result<Vec<_>>>()?;
+    let id = std::env::var("NSL_MIXED_QA_ID")?;
+    let first_id = std::env::var("NSL_MIXED_QA_DLC_ID")?;
+    let second_id = std::env::var("NSL_MIXED_QA_DLC2_ID")?;
+    let version = std::env::var("NSL_MIXED_QA_VERSION")?.parse::<i64>()?;
+    let first_version = std::env::var("NSL_MIXED_QA_DLC_VERSION")?.parse::<i64>()?;
+    let second_version = std::env::var("NSL_MIXED_QA_DLC2_VERSION")?.parse::<i64>()?;
+    let installed = std::env::var("NSL_MIXED_QA_INSTALLED")?.parse::<i64>()?;
+    let private = tempfile::Builder::new()
+        .prefix("nsl-group-local-")
+        .tempdir_in(&root)?;
+    let original = private.path().join("base.nsz");
+    std::fs::copy(&input[0], &original)?;
+    let (mut app, _dir) = seeded_app();
+    app.torrent_engine = None;
+    let ctx = run_app_ticks(&mut app, 2);
+    wait_for_rows(&mut app, &ctx);
+    let mut game = app
+        .rows
+        .iter()
+        .find(|r| r.has_base)
+        .context("fixture base missing")?
+        .clone();
+    game.title_id = id.clone();
+    game.path = original.to_string_lossy().into_owned();
+    game.file_type = "nsz".into();
+    game.version = 0;
+    game.update_version = installed;
+    game.latest_version = version;
+    game.package_versions.clear();
+    game.missing_dlcs = vec![
+        (first_id.clone(), "First local DLC".into()),
+        (second_id.clone(), "Second local DLC".into()),
+    ];
+    let mut updates = update_batch::new_update_batch(std::slice::from_ref(&game), &[], "");
+    let mut dlcs = update_batch::new_dlc_batch(std::slice::from_ref(&game), &[], "");
+    anyhow::ensure!(updates.rows.len() == 1 && dlcs.rows.len() == 2);
+    updates.running = false;
+    dlcs.running = false;
+    let folder = app.base_dir.join("downloads").join("local-mixed-completed");
+    std::fs::create_dir_all(&folder)?;
+    let (first_dlc, second_dlc) = dlcs.rows.split_at_mut(1);
+    for (row, source, expected, label) in [
+        (&mut updates.rows[0], &input[1], version, "update"),
+        (&mut first_dlc[0], &input[2], first_version, "first"),
+        (&mut second_dlc[0], &input[3], second_version, "second"),
+    ] {
+        let path = folder.join(format!(
+            "{label}.{}",
+            source
+                .extension()
+                .and_then(|s| s.to_str())
+                .context("extension")?
+        ));
+        let expected_size = std::fs::metadata(source)?.len();
+        std::fs::copy(source, &path)?;
+        row.job = Some(UpdateBatchJob {
+            key: "shared-local-completed".into(),
+            directory: folder.clone(),
+            output: path,
+            expected_version: expected,
+            expected_file_size: expected_size,
+            original_size: std::fs::metadata(&original)?.len(),
+            transfer_finished: true,
+            recovering_since: None,
+            status: Status::Queued,
+            verifying: None,
+            merge_control: None,
+        });
+    }
+    update_manifest::save_pair(&app.base_dir, &updates, &dlcs)?;
+    let (u, d) = update_manifest::load_all(&app.base_dir)?;
+    app.update_batch = u;
+    app.dlc_batch = d;
+
+    let started = std::time::Instant::now();
+    let mut observed_group = false;
+    let output = loop {
+        app.poll_missing_update_audit(&ctx);
+        observed_group |= app.local_merge_group.is_some();
+        let jobs = app
+            .update_batch
+            .iter()
+            .chain(app.dlc_batch.iter())
+            .flat_map(|b| &b.rows)
+            .map(|r| r.job.as_ref().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            jobs.iter().all(|j| j.verifying.is_none()),
+            "group used a sequential worker"
+        );
+        if jobs.iter().all(|j| matches!(j.status, Status::Merged(_))) {
+            let Status::Merged(path) = &jobs[0].status else {
+                unreachable!()
+            };
+            assert!(jobs
+                .iter()
+                .all(|j| j.status == Status::Merged(path.clone())));
+            break path.clone();
+        }
+        assert!(jobs.iter().all(|j| !matches!(j.status, Status::Failed(_))));
+        anyhow::ensure!(started.elapsed().as_secs() < 240, "local group timeout");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(observed_group);
+    let required = vec![
+        (id.clone(), None, version),
+        (id.clone(), Some(first_id.clone()), first_version),
+        (id.clone(), Some(second_id.clone()), second_version),
+    ];
+    assert_eq!(
+        update_merge::cumulative_merge_source(
+            &original,
+            std::slice::from_ref(&output),
+            &required,
+            &update_merge::MergeControl::default()
+        )?,
+        output
+    );
+    let siblings = std::fs::read_dir(private.path())?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("nsz"))
+        })
+        .count();
+    assert_eq!(siblings, 2, "original plus exactly one new result");
+    let stamp = std::fs::metadata(&output)?.modified()?;
+    let first_elapsed = started.elapsed().as_secs_f64();
+    // Simulate post-publication/pre-checkpoint restart. Same three ready
+    // inputs must recover the existing output rather than create another.
+    let (mut u, mut d) = update_manifest::load_all(&app.base_dir)?;
+    for row in u.iter_mut().chain(d.iter_mut()).flat_map(|b| &mut b.rows) {
+        row.job.as_mut().unwrap().status = Status::Queued;
+    }
+    update_manifest::save_pair(&app.base_dir, u.as_ref().unwrap(), d.as_ref().unwrap())?;
+    app.update_batch = u;
+    app.dlc_batch = d;
+    let recovery = std::time::Instant::now();
+    loop {
+        app.poll_missing_update_audit(&ctx);
+        let jobs = app
+            .update_batch
+            .iter()
+            .chain(app.dlc_batch.iter())
+            .flat_map(|b| &b.rows)
+            .map(|r| r.job.as_ref().unwrap())
+            .collect::<Vec<_>>();
+        if jobs
+            .iter()
+            .all(|j| j.status == Status::Merged(output.clone()))
+        {
+            break;
+        }
+        assert!(jobs
+            .iter()
+            .all(|j| j.verifying.is_none() && !matches!(j.status, Status::Failed(_))));
+        anyhow::ensure!(
+            recovery.elapsed().as_secs() < 60,
+            "group publication recovery timeout"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::metadata(&output)?.modified()?, stamp);
+    let (u, d) = update_manifest::load_all(&app.base_dir)?;
+    assert_eq!(
+        update_manifest::restored_publication_paths(u.as_ref(), d.as_ref()),
+        std::collections::HashSet::from([output.clone()])
+    );
+    println!("STAGE160_LOCAL_GROUP_PASS inputs=3 new_publications=1 final_bytes={} assembly_s={first_elapsed:.3} recovery_s={:.3}",std::fs::metadata(&output)?.len(),recovery.elapsed().as_secs_f64());
+    Ok(())
+}

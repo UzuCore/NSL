@@ -30,6 +30,8 @@ const DEFAULT_ZSTD_LEVEL: i32 = 6;
 const MERGE_WORK_MARKER: &str = ".nsl-merge-owner-v1";
 
 mod fast_nsz;
+mod local_group;
+pub(crate) use local_group::{merge_local_nsz_group, LocalPatchInput, MAX_LOCAL_GROUP};
 
 /// Per-worker cancellation and measured per-stage progress. Unknown totals
 /// remain indeterminate instead of displaying a fabricated overall percent.

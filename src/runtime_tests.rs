@@ -6508,3 +6508,93 @@ fn run_until_idle(app: &mut NslApp, ctx: &egui::Context) -> bool {
     }
     false
 }
+
+#[test]
+fn stage114_cached_sort_preserves_unicode_casefold_and_stable_ties() {
+    let (mut app, _dir) = seeded_app();
+    let ctx = run_app_ticks(&mut app, 2);
+    wait_for_rows(&mut app, &ctx);
+    let template = app.rows.iter().find(|r| r.has_base).unwrap().clone();
+    app.rows = ["Zeta", "alpha", "ALPHA", "가나다", "Éclair", "éclair"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut row = template.clone();
+            row.id = 10_000 + index as i64;
+            row.title_name = (*name).into();
+            row.path = format!("C:/qa/{name}.nsp");
+            row
+        })
+        .collect();
+    app.rows_generation = app.rows_generation.wrapping_add(1);
+    app.folder_filter.clear();
+    app.kind_filter = "base".into();
+    for column in ["name", "path"] {
+        for desc in [false, true] {
+            app.sort_column = column.into();
+            app.sort_desc = desc;
+            let mut expected = app.rows.clone();
+            expected.sort_by(|a, b| {
+                let key = |r: &library::GameFile| {
+                    if column == "name" {
+                        r.title_name.to_lowercase()
+                    } else {
+                        r.path.to_lowercase()
+                    }
+                };
+                let order = key(a).cmp(&key(b));
+                if desc {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+            let view = app.library_rows_cached();
+            assert_eq!(
+                view.iter().map(|r| r.id).collect::<Vec<_>>(),
+                expected.iter().map(|r| r.id).collect::<Vec<_>>()
+            );
+            assert!(std::sync::Arc::ptr_eq(&view, &app.library_rows_cached()));
+        }
+    }
+}
+
+#[test]
+#[ignore = "isolated read-only DB snapshot, measures constructor and UI filtering"]
+fn stage113_isolated_snapshot_startup_and_filter_benchmark() -> anyhow::Result<()> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir()?;
+    database::backup_read_only(&root.join("library.db"), &dir.path().join("library.db"))?;
+    let mut config = database::Config::default();
+    config
+        .settings
+        .insert("auto_update_check".into(), "0".into());
+    config.settings.insert("scan_icon".into(), "0".into());
+    config.settings.insert("scan_screenshot".into(), "0".into());
+    database::save_config(&dir.path().join("config.json"), &config)?;
+    let begun = std::time::Instant::now();
+    let mut app = NslApp::with_base_dir(dir.path().to_path_buf())?;
+    let construct = begun.elapsed().as_secs_f64() * 1000.0;
+    app.headless_mode = true;
+    let ctx = run_app_ticks(&mut app, 1);
+    wait_for_rows(&mut app, &ctx);
+    let ready = begun.elapsed().as_secs_f64() * 1000.0;
+    let mut measurements = Vec::new();
+    for i in 0..20 {
+        app.sort_column = if i % 2 == 0 { "name" } else { "path" }.into();
+        app.sort_desc = i % 3 == 0;
+        app.search_committed = if i % 2 == 0 { "" } else { "a" }.into();
+        app.folder_filter.clear();
+        let began = std::time::Instant::now();
+        let matching = app.library_rows_cached();
+        let ms = began.elapsed().as_secs_f64() * 1000.0;
+        assert!(std::sync::Arc::ptr_eq(
+            &matching,
+            &app.library_rows_cached()
+        ));
+        measurements.push(ms);
+    }
+    measurements.sort_by(f64::total_cmp);
+    println!("STAGE113_SNAPSHOT_STARTUP rows={} construct_ms={construct:.2} rows_ready_ms={ready:.2} filter_median_ms={:.3} filter_max_ms={:.3}",app.rows.len(),(measurements[9]+measurements[10])/2.0,measurements[19]);
+    Ok(())
+}

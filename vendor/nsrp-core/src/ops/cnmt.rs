@@ -135,6 +135,7 @@ pub fn discover_game_metadata(
     prod_keys: &Path,
     cancel: &AtomicBool,
 ) -> Result<(Vec<ContainerEntry>, Vec<CnmtInfo>, bool)> {
+    ensure!(!cancel.load(Ordering::Relaxed), "CNMT discovery cancelled");
     let primary_entries = list_entries(container, true)?;
     let primary = extract_and_parse_cnmts(
         container,
@@ -154,6 +155,7 @@ pub fn discover_game_metadata(
         return Ok((primary_entries, primary?, false));
     }
 
+    ensure!(!cancel.load(Ordering::Relaxed), "CNMT discovery cancelled");
     let primary_cnmts = primary.unwrap_or_default();
     let all_entries = list_entries(container, false)?;
     let primary_meta_names = primary_entries
@@ -205,6 +207,7 @@ pub fn discover_game_metadata(
                     .is_some_and(|base| primary_game_bases.contains(&base))
         })
         .collect::<Vec<_>>();
+    ensure!(!cancel.load(Ordering::Relaxed), "CNMT discovery cancelled");
     game_cnmts = select_latest_by_title(&game_cnmts);
 
     let primary_game_count = primary_cnmts

@@ -351,38 +351,62 @@ impl NslApp {
             .filter(|row| self.row_matches_current_filter(row))
             .cloned()
             .collect::<Vec<_>>();
-        matching.sort_by(|a, b| {
-            let ordering = match self.sort_column.as_str() {
-                "id" => a.title_id.cmp(&b.title_id),
-                "type" => a.content_type.cmp(&b.content_type),
-                "version" => a.version.cmp(&b.version),
-                "latest_ver" => a.latest_version.cmp(&b.latest_version),
-                "dlc" => a.dlc_count.cmp(&b.dlc_count),
-                "size" => a.size.cmp(&b.size),
-                "path" => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
-                "status" => {
-                    let status = |row: &library::GameFile| {
-                        if row.latest_version == 0 {
-                            0
-                        } else if row.version.max(row.update_version) < row.latest_version {
-                            1
-                        } else {
-                            2
-                        }
-                    };
-                    status(a).cmp(&status(b))
+        match self.sort_column.as_str() {
+            "path" | "name" => {
+                let path = self.sort_column == "path";
+                let desc = self.sort_desc;
+                let key = |row: &library::GameFile| {
+                    if path {
+                        row.path.to_lowercase()
+                    } else {
+                        row.title_name.to_lowercase()
+                    }
+                };
+                if desc {
+                    matching.sort_by_cached_key(|row| std::cmp::Reverse(key(row)));
+                } else {
+                    matching.sort_by_cached_key(key);
                 }
-                _ => a
-                    .title_name
-                    .to_lowercase()
-                    .cmp(&b.title_name.to_lowercase()),
-            };
-            if self.sort_desc {
-                ordering.reverse()
-            } else {
-                ordering
             }
-        });
+            "id" | "type" | "version" | "latest_ver" | "dlc" | "size" | "status" => {
+                matching.sort_by(|a, b| {
+                    let ordering = match self.sort_column.as_str() {
+                        "id" => a.title_id.cmp(&b.title_id),
+                        "type" => a.content_type.cmp(&b.content_type),
+                        "version" => a.version.cmp(&b.version),
+                        "latest_ver" => a.latest_version.cmp(&b.latest_version),
+                        "dlc" => a.dlc_count.cmp(&b.dlc_count),
+                        "size" => a.size.cmp(&b.size),
+                        "status" => {
+                            let status = |row: &library::GameFile| {
+                                if row.latest_version == 0 {
+                                    0
+                                } else if row.version.max(row.update_version) < row.latest_version {
+                                    1
+                                } else {
+                                    2
+                                }
+                            };
+                            status(a).cmp(&status(b))
+                        }
+                        _ => std::cmp::Ordering::Equal,
+                    };
+                    if self.sort_desc {
+                        ordering.reverse()
+                    } else {
+                        ordering
+                    }
+                });
+            }
+            _ => {
+                if self.sort_desc {
+                    matching
+                        .sort_by_cached_key(|row| std::cmp::Reverse(row.title_name.to_lowercase()));
+                } else {
+                    matching.sort_by_cached_key(|row| row.title_name.to_lowercase());
+                }
+            }
+        }
         self.filtered_rows = Arc::new(matching);
         self.filtered_key = Some(key);
         self.filtered_rows.clone()

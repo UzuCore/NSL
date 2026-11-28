@@ -29,8 +29,16 @@ fn begin_atomic_package(out_path: &Path) -> Result<NamedTempFile> {
         .tempfile_in(parent)?)
 }
 
-fn commit_atomic_package(mut staged: NamedTempFile, out_path: &Path) -> Result<()> {
+fn commit_atomic_package(
+    mut staged: NamedTempFile,
+    out_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
     staged.as_file_mut().sync_all()?;
+    anyhow::ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "PFS0 publication cancelled"
+    );
     if let Err(error) = staged.persist_noclobber(out_path) {
         // PersistError would keep the temporary file alive in the error
         // chain. Delete it now instead of leaving a huge hidden partial.
@@ -260,16 +268,17 @@ where
     let mut string_offsets = Vec::with_capacity(names.len());
     let mut seen = HashSet::new();
     for name in names {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "PFS0 build cancelled");
         validate_name(name)?;
         if !seen.insert(name.to_lowercase()) {
             bail!("중복 PFS0 파일명: {name}");
         }
         string_offsets.push(u32::try_from(strings.len()).context("PFS0 문자열 테이블 크기 초과")?);
-        strings.extend_from_slice(name.as_bytes());
-        strings.push(0);
-        if strings.len() > MAX_STRING_TABLE as usize {
+        if strings.len().saturating_add(name.len()).saturating_add(1) > MAX_STRING_TABLE as usize {
             bail!("PFS0 문자열 테이블이 너무 큽니다");
         }
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
     }
     let header_size = 16usize + names.len() * 24 + strings.len();
     let aligned_header = (header_size + 1 + 0x1f) & !0x1f;
@@ -324,7 +333,11 @@ where
         Ok(())
     })();
     result?;
-    commit_atomic_package(staged, out_path)
+    anyhow::ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "PFS0 publication cancelled"
+    );
+    commit_atomic_package(staged, out_path, cancel)
 }
 
 /// Mixed direct-region and generated-file PFS0 assembly. All source ranges
@@ -346,6 +359,7 @@ pub fn build_from_sources(
     let mut sizes = Vec::with_capacity(entries.len());
     let mut seen = HashSet::new();
     for (name, source) in entries {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "PFS0 build cancelled");
         validate_name(name)?;
         if !seen.insert(name.to_lowercase()) {
             bail!("중복 PFS0 파일명: {name}");
@@ -418,7 +432,11 @@ pub fn build_from_sources(
         Ok(())
     })();
     result?;
-    commit_atomic_package(staged, out_path)
+    anyhow::ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "PFS0 publication cancelled"
+    );
+    commit_atomic_package(staged, out_path, cancel)
 }
 
 /// Keep at most four buffered source handles across interleaved entries.
@@ -756,6 +774,21 @@ mod tests {
         let idx = Pfs0Index::parse(&out)?;
         assert_eq!(idx.entries.len(), 2);
         assert_eq!(idx.read_entry(&out, idx.entry("a.nca").unwrap())?, b"abc");
+        Ok(())
+    }
+    #[test]
+    fn stage107_stream_cancellation_after_last_payload_never_publishes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("cancelled.nsp");
+        let cancel = AtomicBool::new(false);
+        let result = build_from_streams(&["data.nca".into()], &path, &cancel, |_, out| {
+            out.write_all(&[7u8; 128])?;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(root.path())?.count(), 0);
         Ok(())
     }
 }

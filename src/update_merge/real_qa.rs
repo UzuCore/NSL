@@ -943,3 +943,71 @@ fn real_package_preflight_readonly() {
         }
     }
 }
+
+/// Local, explicitly supplied disposable package copies. Exercise cross-kind
+/// predecessor selection without any catalog access or external downloads.
+#[test]
+#[ignore = "requires isolated real local Base, newer Update and DLC copies"]
+fn stage103_cross_kind_cumulative_local_packages() -> Result<()> {
+    let root = fs::canonicalize(std::env::var("NSL_MIXED_QA_ROOT")?)?;
+    let paths = [
+        "NSL_MIXED_QA_BASE",
+        "NSL_MIXED_QA_PATCH",
+        "NSL_MIXED_QA_DLC",
+    ]
+    .iter()
+    .map(|key| -> Result<PathBuf> {
+        let path = fs::canonicalize(std::env::var(key)?)?;
+        anyhow::ensure!(
+            path.starts_with(&root) && path.is_file(),
+            "Refusing non-QA input"
+        );
+        Ok(path)
+    })
+    .collect::<Result<Vec<_>>>()?;
+    let base_id = std::env::var("NSL_MIXED_QA_ID")?;
+    let dlc_id = std::env::var("NSL_MIXED_QA_DLC_ID")?;
+    let version = std::env::var("NSL_MIXED_QA_VERSION")?.parse::<i64>()?;
+    let dlc_version = std::env::var("NSL_MIXED_QA_DLC_VERSION")?.parse::<i64>()?;
+    let control = MergeControl::default();
+    let begun = std::time::Instant::now();
+    let first = merge_or_recover_dlc_controlled(
+        &paths[0],
+        &paths[2],
+        &base_id,
+        &dlc_id,
+        dlc_version,
+        &control,
+    )?;
+    let required = vec![(base_id.clone(), Some(dlc_id.clone()), dlc_version)];
+    let source =
+        cumulative_merge_source(&paths[0], std::slice::from_ref(&first), &required, &control)?;
+    anyhow::ensure!(source == first, "Wrong verified predecessor");
+    let final_path =
+        merge_or_recover_existing_controlled(&source, &paths[1], &base_id, version, &control)?;
+    let requirements = vec![
+        (base_id.clone(), Some(dlc_id), dlc_version),
+        (base_id, None, version),
+    ];
+    let latest = cumulative_merge_source(
+        &paths[0],
+        &[first, final_path.clone()],
+        &requirements,
+        &control,
+    )?;
+    anyhow::ensure!(latest == final_path, "Did not choose cumulative descendant");
+    let recovered = merge_or_recover_existing_controlled(
+        &source,
+        &paths[1],
+        &requirements[1].0,
+        version,
+        &control,
+    )?;
+    anyhow::ensure!(recovered == final_path);
+    println!(
+        "STAGE103_MIXED_CUMULATIVE_PASS final_bytes={} elapsed_s={:.3}",
+        fs::metadata(final_path)?.len(),
+        begun.elapsed().as_secs_f64()
+    );
+    Ok(())
+}

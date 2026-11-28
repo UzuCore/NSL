@@ -203,22 +203,37 @@ impl Drop for ImageLoader {
 }
 
 fn decode(path: &std::path::Path, max_edge: u32) -> Option<egui::ColorImage> {
-    if max_edge == 0 || std::fs::metadata(path).ok()?.len() > MAX_SOURCE_BYTES {
+    use image::ImageDecoder;
+    if max_edge == 0 || max_edge > 8192 {
         return None;
     }
-    let dimensions = image::ImageReader::open(path)
-        .ok()?
-        .into_dimensions()
+    // Metadata and decode use the same open handle. A cache file replaced
+    // between two opens must not evade the original dimension/size limits.
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
         .ok()?;
-    if dimensions.0 == 0
-        || dimensions.1 == 0
-        || dimensions.0 > 8192
-        || dimensions.1 > 8192
-        || u64::from(dimensions.0) * u64::from(dimensions.1) > MAX_DECODE_PIXELS
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS
+        || decoder.total_bytes() > 192 * 1024 * 1024
     {
         return None;
     }
-    let thumbnail = image::open(path)
+    let thumbnail = image::DynamicImage::from_decoder(decoder)
         .ok()?
         .thumbnail(max_edge, max_edge)
         .to_rgba8();
@@ -337,5 +352,18 @@ mod tests {
             .unwrap();
         assert!(result.image.is_none());
         assert_eq!(result.selection, Some(4));
+    }
+    #[test]
+    fn stage116_single_handle_decode_checks_thumbnail_and_rejects_bad_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("valid.png");
+        image::DynamicImage::new_rgb8(64, 32).save(&source).unwrap();
+        let loaded = decode(&source, 16).unwrap();
+        assert_eq!(loaded.size, [16, 8]);
+        assert!(decode(&source, 0).is_none());
+        assert!(decode(&source, 8193).is_none());
+        let bad = dir.path().join("bad.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+        assert!(decode(&bad, 16).is_none());
     }
 }

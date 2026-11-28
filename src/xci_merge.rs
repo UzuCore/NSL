@@ -231,8 +231,9 @@ fn build_merged_xci_from_sources(
         .data_start
         .checked_add(new_secure.offset)
         .context("XCI secure 오프셋 초과")?;
-    let secure_index = hfs0::Hfs0Index::parse_at(&mut out, secure_start, padded)
-        .context("생성된 XCI secure 인덱스 검증 실패")?;
+    let secure_index =
+        hfs0::Hfs0Index::parse_partition_at(&mut out, secure_start, new_secure.size, padded)
+            .context("생성된 XCI secure 인덱스 검증 실패")?;
     anyhow::ensure!(
         secure_index.entries.len() == sources.len(),
         "생성된 XCI secure의 콘텐츠 수가 일치하지 않습니다"

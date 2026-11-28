@@ -86,7 +86,9 @@ pub fn validate_ncz_region_layout<R: Read + Seek>(
     ncz_size: u64,
 ) -> Result<u64> {
     let header = parse_region_header(reader, ncz_base, ncz_size)?;
-    Ok(NCZ_HEADER_SIZE as u64 + validate_region_layout(&header, ncz_size)?)
+    (NCZ_HEADER_SIZE as u64)
+        .checked_add(validate_region_layout(&header, ncz_size)?)
+        .context("Decoded NCZ size overflow")
 }
 
 fn validate_region_layout(header: &RegionHeader, ncz_size: u64) -> Result<u64> {
@@ -362,7 +364,7 @@ fn parse_region_header<R: Read + Seek>(
         });
     }
 
-    validated_ncz_body_size(&sections)?;
+    let expected_body = validated_ncz_body_size(&sections)?;
     let after_sections = reader.stream_position()?;
     if after_sections < base || after_sections - base + 8 > size {
         bail!("NCZ section table이 엔트리 범위를 벗어납니다");
@@ -394,6 +396,19 @@ fn parse_region_header<R: Read + Seek>(
                 .checked_add(24 + (block_count as u64) * 4)
                 .is_some_and(|end| end < size),
             "NCZBLOCK size table exceeds the current archive entry"
+        );
+        ensure!(
+            (14..=24).contains(&exponent),
+            "NCZBLOCK exponent outside safe range"
+        );
+        ensure!(
+            decompressed_size as u64 == expected_body,
+            "NCZBLOCK body length mismatch"
+        );
+        let expected_count = expected_body.div_ceil(1u64 << exponent);
+        ensure!(
+            block_count as u64 == expected_count,
+            "NCZBLOCK block count mismatch"
         );
         let mut compressed_sizes = Vec::with_capacity(block_count as usize);
         for _ in 0..block_count {

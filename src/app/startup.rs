@@ -86,6 +86,8 @@ impl NslApp {
             status: "대기".into(),
             scan_result: None,
             batch_rescan_pending: false,
+            batch_index_paths: HashSet::new(),
+            scan_is_publication_index: false,
             scan_cancel: None,
             scan_progress: None,
             titledb_progress: None,

@@ -1007,9 +1007,15 @@ fn real_patch_loopback_torrent_to_restarted_batch_and_native_merge() -> anyhow::
             hasher.update(&block[..read]);
         }
     }
-    let qa_root = PathBuf::from("E:\\NSL_QA_20261120");
-    let original_base = qa_root.join("small").join("base.nsz");
-    let original_patch = qa_root.join("small").join("patch.nsp");
+    let qa_root = std::env::var_os("NSL_STAGE87_QA_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("E:\\NSL_QA_20261120"));
+    let original_base = std::env::var_os("NSL_STAGE87_BASE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| qa_root.join("small").join("base.nsz"));
+    let original_patch = std::env::var_os("NSL_STAGE87_PATCH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| qa_root.join("small").join("patch.nsp"));
     anyhow::ensure!(
         original_base.is_file() && original_patch.is_file(),
         "Stage 16 read-only real game fixtures are unavailable"
@@ -1036,6 +1042,7 @@ fn real_patch_loopback_torrent_to_restarted_batch_and_native_merge() -> anyhow::
     let (seed_runtime, seed_session, _seed_handle, tracker, magnet) =
         local_file_seeder(&seed_file, &seed_dir, 48 * 1024 * 1024);
     let mut app = crate::NslApp::with_base_dir(app_dir.clone())?;
+    app.folders = vec![game_dir.to_string_lossy().into_owned()];
     let engine = Arc::clone(
         app.torrent_engine
             .as_ref()
@@ -1055,8 +1062,12 @@ fn real_patch_loopback_torrent_to_restarted_batch_and_native_merge() -> anyhow::
         !app_dir.join("downloads").join("stage16-real").exists(),
         "Metadata-only preview wrote a payload"
     );
-    let base_id = "0100F7301AAB6000".to_string();
-    let wanted_version = 65536;
+    let base_id =
+        std::env::var("NSL_STAGE87_BASE_ID").unwrap_or_else(|_| "0100F7301AAB6000".to_owned());
+    let wanted_version = std::env::var("NSL_STAGE87_VERSION")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(65536);
     app.update_batch = Some(crate::update_batch::UpdateBatch {
         kind: crate::update_batch::BatchKind::Update,
         rows: vec![crate::update_batch::UpdateBatchRow {
@@ -1064,7 +1075,7 @@ fn real_patch_loopback_torrent_to_restarted_batch_and_native_merge() -> anyhow::
             merge_permitted: true,
             title_id: base_id.clone(),
             dlc_id: None,
-            name: "Stage16 localhost-only Horror Tale 2 update".into(),
+            name: "Local isolated package QA".into(),
             installed_version: 0,
             latest_version: wanted_version,
             original_path: game.clone(),
@@ -1187,7 +1198,35 @@ fn real_patch_loopback_torrent_to_restarted_batch_and_native_merge() -> anyhow::
     anyhow::ensure!(output
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("nsz")));
-    anyhow::ensure!(std::fs::metadata(&output)?.len() == 330_474_468);
+    anyhow::ensure!(std::fs::metadata(&output)?.len() > 0);
+    // Verify the actual production publication-index worker, not just the
+    // existence of the merged file. No directory-wide rescan is required.
+    app.poll_batch_rescan(&ctx);
+    anyhow::ensure!(
+        app.scan_is_publication_index,
+        "targeted publication index did not start"
+    );
+    let indexed = app
+        .scan_result
+        .as_ref()
+        .context("Missing publication index worker")?
+        .recv_timeout(Duration::from_secs(90))?
+        .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        indexed == (1, 0, false, 0),
+        "targeted publication index failed: {indexed:?}"
+    );
+    let (rows, stats) = app.db.files_and_stats("db")?;
+    anyhow::ensure!(
+        stats.file_count == 1
+            && rows.len() == 1
+            && rows[0].has_base
+            && rows[0].has_update
+            && rows[0].update_version >= wanted_version
+            && rows[0].verified_base,
+        "published native package was not indexed correctly"
+    );
+    println!("STAGE87_TARGETED_DB_INDEX_PASS records=1 unrelated_pruned=0");
     anyhow::ensure!(checksum(&downloaded)? == original_patch_sha);
     anyhow::ensure!(checksum(&game)? == original_base_sha);
     anyhow::ensure!(checksum(&original_patch)? == original_patch_sha);
@@ -3239,5 +3278,117 @@ fn stage55_preview_cache_survives_peer_outage_and_restart() -> anyhow::Result<()
         "STAGE55_OFFLINE_CACHE_PASS elapsed_s={:.3}",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+/// Repeat completed transfer and durable removal on one engine instance.
+/// The generated payloads, tracker and peers are loopback-only.
+#[test]
+#[ignore = "loopback repeated transfer/cleanup soak on one engine"]
+fn stage95_same_engine_repeated_transfer_cleanup() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let seed_dir = root.path().join("seed");
+    let downloads = root.path().join("client").join("downloads");
+    std::fs::create_dir_all(&seed_dir)?;
+    let source = seed_dir.join("soak.bin");
+    let payload: Vec<u8> = (0..262144usize).map(|i| ((i * 37) % 251) as u8).collect();
+    std::fs::write(&source, &payload)?;
+    let (_rt, _seeder, _handle, _tracker, magnet) =
+        local_file_seeder(&source, &seed_dir, 1024 * 1024);
+    let engine = TorrentEngine::new(downloads.clone())?;
+    let preview = engine
+        .preview_files(&magnet)?
+        .receiver
+        .recv_timeout(Duration::from_secs(25))?
+        .map_err(anyhow::Error::msg)?;
+    let cycles = std::env::var("NSL_QA_SOAK_CYCLES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(6)
+        .clamp(1, 60);
+    for cycle in 0..cycles {
+        let folder = format!("soak-{cycle:02}");
+        let key = engine.start_download_selected(
+            "soak",
+            &magnet,
+            PathBuf::from(&folder),
+            Some(preview.torrent_bytes.clone()),
+            Some(vec![0]),
+        )?;
+        let start = Instant::now();
+        loop {
+            let (progress, notices) = engine.poll();
+            anyhow::ensure!(
+                progress.iter().all(|(_, p)| p.error.is_none()),
+                "soak transfer error"
+            );
+            let mut complete = false;
+            for notice in notices {
+                if let EngineNotice::Download { key: id, result } = notice {
+                    if id == key {
+                        result.map_err(anyhow::Error::msg)?;
+                        complete = true;
+                    }
+                }
+            }
+            if complete {
+                break;
+            }
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "soak transfer timeout"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            std::fs::read(downloads.join(&folder).join("soak.bin"))?,
+            payload
+        );
+        engine.cancel(&key, false);
+        let start = Instant::now();
+        loop {
+            let (progress, notices) = engine.poll();
+            for notice in notices {
+                if let EngineNotice::Command {
+                    key: id, result, ..
+                } = notice
+                {
+                    if id == key {
+                        result.map_err(anyhow::Error::msg)?;
+                    }
+                }
+            }
+            if progress.iter().all(|(id, _)| id != &key) {
+                break;
+            }
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(15),
+                "soak removal timeout"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let journal: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            downloads
+                .parent()
+                .unwrap()
+                .join("torrent-session/session.json"),
+        )?)?;
+        anyhow::ensure!(
+            journal["torrents"]
+                .as_object()
+                .is_some_and(|m| m.is_empty()),
+            "soak leaked persisted session"
+        );
+        assert_eq!(
+            std::fs::read(downloads.join(&folder).join("soak.bin"))?,
+            payload
+        );
+        println!(
+            "STAGE95_CYCLE_PASS {}/{} payload_bytes={} journal_empty=true",
+            cycle + 1,
+            cycles,
+            payload.len()
+        );
+    }
     Ok(())
 }

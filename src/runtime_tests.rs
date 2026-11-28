@@ -2012,15 +2012,29 @@ fn queued_reload_runs_after_inflight_reload_finishes() {
     let (mut app, _dir) = seeded_app();
     let ctx = run_app_ticks(&mut app, 2);
     wait_for_rows(&mut app, &ctx);
-    let (tx, rx) = mpsc::channel::<std::result::Result<Vec<library::GameFile>, String>>();
+    let (tx, rx) = mpsc::channel::<std::result::Result<LibraryReload, String>>();
     app.reload_result = Some(rx);
     app.start_reload();
     assert!(app.reload_dirty);
-    tx.send(Ok(app.rows.clone())).unwrap();
+    tx.send(Ok((app.rows.clone(), app.stats))).unwrap();
     run_app_ticks(&mut app, 1);
     assert!(!app.reload_dirty);
     assert!(app.reload_result.is_some(), "new reload was dropped");
     wait_for_rows(&mut app, &ctx);
+}
+
+#[test]
+fn stage89_publication_index_request_survives_busy_scan_worker() {
+    let (mut app, _dir) = seeded_app();
+    let ctx = egui::Context::default();
+    let (_tx, rx) = mpsc::channel::<std::result::Result<ScanOutcome, String>>();
+    app.scan_result = Some(rx);
+    app.batch_index_paths
+        .insert(app.base_dir.join("published.nsz"));
+    app.batch_rescan_pending = true;
+    app.poll_batch_rescan(&ctx);
+    assert!(app.batch_rescan_pending);
+    assert_eq!(app.batch_index_paths.len(), 1);
 }
 
 #[test]

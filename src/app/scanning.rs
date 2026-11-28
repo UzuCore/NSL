@@ -1,6 +1,7 @@
 //! Reload and scan the library using isolated background workers.
 
 use crate::*;
+use anyhow::Context;
 
 /// Keep the fast metadata-only cache path, but never treat a file rewritten
 /// within the same second as unchanged. SQLite preserves the f64 timestamp
@@ -82,6 +83,100 @@ fn validated_legacy_replacement(
     Some(upgraded)
 }
 
+fn index_published_paths(
+    db: &database::Database,
+    paths: HashSet<PathBuf>,
+    roots: &[String],
+    cancel: &AtomicBool,
+    progress: &ScanProgress,
+    log: &mpsc::Sender<String>,
+) -> Result<ScanOutcome> {
+    let roots = roots
+        .iter()
+        .filter_map(|root| {
+            let canonical = std::fs::canonicalize(root).ok()?;
+            canonical.is_dir().then_some((root, canonical))
+        })
+        .collect::<Vec<_>>();
+    let mut records = Vec::with_capacity(paths.len());
+    let mut errors = 0;
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let result = (|| -> Result<database::FileRecord> {
+            let metadata = std::fs::symlink_metadata(&path)?;
+            anyhow::ensure!(
+                metadata.file_type().is_file(),
+                "병합 결과가 일반 파일이 아닙니다"
+            );
+            let canonical = path.canonicalize()?;
+            let scan_folder = roots
+                .iter()
+                .filter(|(_, real)| canonical.starts_with(real))
+                .max_by_key(|(_, real)| real.components().count())
+                .map(|(root, _)| normalize_scan_path_text(root))
+                .context("병합 결과가 등록된 스캔 폴더에 없습니다")?;
+            let filename = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .context("파일명 오류")?;
+            let file_type = path
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            anyhow::ensure!(
+                matches!(file_type.as_str(), "nsp" | "nsz" | "xci" | "xcz"),
+                "지원하지 않는 병합 형식"
+            );
+            let scanned = scanner::scan_file_hashed(&path, filename, scanner::fast_hash(&path)?)?;
+            anyhow::ensure!(
+                scanned.contents.iter().any(|c| c.content_type == "base"
+                    && matches!(
+                        c.source.as_str(),
+                        "header_cnmt" | "header_native" | "header_native_card"
+                    )),
+                "병합 결과의 원본 CNMT를 확인하지 못했습니다"
+            );
+            let after = std::fs::metadata(&path)?;
+            anyhow::ensure!(
+                after.len() == metadata.len() && after.modified()? == metadata.modified()?,
+                "검증 중 병합 결과 파일이 변경되었습니다"
+            );
+            Ok(database::FileRecord {
+                path: normalize_scan_path(&path),
+                filename: filename.to_owned(),
+                size: i64::try_from(metadata.len())?,
+                mtime: metadata
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|t| t.as_secs_f64()),
+                file_type,
+                scan_folder,
+                fast_hash: scanned.fast_hash,
+                nacp_ko: scanned.nacp_ko,
+                nacp_en: scanned.nacp_en,
+                nacp_ja: scanned.nacp_ja,
+                contents: scanned.contents,
+            })
+        })();
+        match result {
+            Ok(record) => records.push(record),
+            Err(error) => {
+                errors += 1;
+                let _ = log.send(format!(
+                    "병합 결과 색인 보류 (파일 및 기존 기록 보존): {error:#}"
+                ));
+            }
+        }
+        progress.completed.fetch_add(1, Ordering::Relaxed);
+    }
+    db.upsert_files(&records)?;
+    Ok((records.len(), 0, cancel.load(Ordering::Relaxed), errors))
+}
+
 impl NslApp {
     pub(crate) fn start_reload(&mut self) {
         if self.reload_result.is_some() {
@@ -101,9 +196,69 @@ impl NslApp {
         let (tx, rx) = mpsc::channel();
         self.reload_result = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(db.files(&mode).map_err(|e| e.to_string()));
+            let _ = tx.send(db.files_and_stats(&mode).map_err(|e| e.to_string()));
         });
     }
+    /// Coalesce merge publications; a blocked predecessor must not starve
+    /// indexing of already published files. If a cleanup retired previously
+    /// indexed intermediates, retain the normal incremental reconciliation.
+    pub(crate) fn poll_batch_rescan(&mut self, ctx: &egui::Context) {
+        if !self.batch_rescan_pending && self.batch_index_paths.is_empty() {
+            return;
+        }
+        let merge_active = self
+            .update_batch
+            .iter()
+            .chain(self.dlc_batch.iter())
+            .flat_map(|batch| &batch.rows)
+            .any(|row| row.job.as_ref().is_some_and(|job| job.verifying.is_some()));
+        if self.scan_result.is_some()
+            || self.titledb_result.is_some()
+            || self.bulk_rename_result.is_some()
+            || self.orphan_cleanup_result.is_some()
+            || self.media_result.is_some()
+            || merge_active
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+        if self.batch_rescan_pending {
+            self.batch_rescan_pending = false;
+            self.batch_index_paths.clear();
+            self.start_scan(true);
+        } else {
+            self.start_published_index();
+        }
+    }
+
+    fn start_published_index(&mut self) {
+        let paths = std::mem::take(&mut self.batch_index_paths);
+        if self.folders.is_empty() || !scanner::has_prod_keys() {
+            self.status =
+                "병합 파일은 유지됩니다. 스캔 폴더와 키를 확인한 뒤 라이브러리를 갱신하세요".into();
+            return;
+        }
+        let roots = self.folders.clone();
+        let db = self.db.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(ScanProgress {
+            completed: AtomicUsize::new(0),
+            total: AtomicUsize::new(paths.len()),
+        });
+        let log = self.log_sender.clone();
+        let (tx, rx) = mpsc::channel();
+        self.scan_result = Some(rx);
+        self.scan_is_publication_index = true;
+        self.scan_cancel = Some(cancel.clone());
+        self.scan_progress = Some(progress.clone());
+        self.status = format!("병합 결과 {}개 라이브러리 반영 중", paths.len());
+        std::thread::spawn(move || {
+            let result = index_published_paths(&db, paths, &roots, &cancel, &progress, &log)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
     pub(crate) fn start_scan(&mut self, incremental: bool) {
         if self.scan_result.is_some() {
             return;
@@ -156,6 +311,7 @@ impl NslApp {
             .unwrap_or(default_threads);
         let (tx, rx) = mpsc::channel();
         self.scan_result = Some(rx);
+        self.scan_is_publication_index = false;
         self.status = "파일 검색 및 분석 중…".into();
         let log = self.log_sender.clone();
         // A one-time full re-analysis after the scan schema changes; otherwise
@@ -622,5 +778,57 @@ mod metadata_cache_tests {
             4096,
             Some(f64::NAN)
         ));
+    }
+    #[test]
+    fn stage86_targeted_index_rejects_unverified_and_outside_root_files_without_pruning() {
+        use crate::{scanner, ScanProgress};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::{collections::HashSet, sync::mpsc};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("games");
+        std::fs::create_dir(&root).unwrap();
+        let invalid = root.join("[NSL Merged] [0100D2C0115B6000][v65536].nsp");
+        let outside = dir.path().join("outside.nsp");
+        std::fs::write(&invalid, b"invalid package").unwrap();
+        std::fs::write(&outside, b"outside root").unwrap();
+        let db = database::Database::open(dir.path().join("test.db")).unwrap();
+        db.init().unwrap();
+        db.upsert_files(&[database::FileRecord {
+            path: root.join("existing.nsp").to_string_lossy().into_owned(),
+            filename: "existing.nsp".into(),
+            size: 123,
+            mtime: None,
+            file_type: "nsp".into(),
+            scan_folder: root.to_string_lossy().into_owned(),
+            fast_hash: "fixture".into(),
+            nacp_ko: String::new(),
+            nacp_en: String::new(),
+            nacp_ja: String::new(),
+            contents: vec![scanner::Content {
+                title_id: Some("0100D2C0115B6000".into()),
+                version: 0,
+                content_type: "base".into(),
+                source: "header_native".into(),
+            }],
+        }])
+        .unwrap();
+        let progress = ScanProgress {
+            completed: AtomicUsize::new(0),
+            total: AtomicUsize::new(2),
+        };
+        let (log, _rx) = mpsc::channel();
+        let result = super::index_published_paths(
+            &db,
+            HashSet::from([invalid.clone(), outside.clone()]),
+            &[root.to_string_lossy().into_owned()],
+            &AtomicBool::new(false),
+            &progress,
+            &log,
+        )
+        .unwrap();
+        assert_eq!(result, (0, 0, false, 2));
+        assert_eq!(db.stats().unwrap().file_count, 1);
+        assert_eq!(std::fs::read(invalid).unwrap(), b"invalid package");
+        assert_eq!(std::fs::read(outside).unwrap(), b"outside root");
     }
 }

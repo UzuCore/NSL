@@ -320,6 +320,7 @@ struct ScanProgress {
 
 /// Files scanned, stale rows removed, cancellation and recoverable errors.
 type ScanOutcome = (usize, usize, bool, usize);
+type LibraryReload = (Vec<library::GameFile>, database::LibraryStats);
 
 fn paint_selectable_cell(
     ui: &egui::Ui,
@@ -775,8 +776,11 @@ struct NslApp {
     reset_panel_width: bool,
     status: String,
     scan_result: Option<Receiver<std::result::Result<ScanOutcome, String>>>,
-    /// When a merge finishes during an existing scan, run a follow-up scan.
+    /// A cleanup that retired indexed intermediates still needs a scoped
+    /// incremental reconciliation. Normal publications index only new paths.
     batch_rescan_pending: bool,
+    batch_index_paths: HashSet<PathBuf>,
+    scan_is_publication_index: bool,
     scan_cancel: Option<Arc<AtomicBool>>,
     scan_progress: Option<Arc<ScanProgress>>,
     titledb_progress: Option<Arc<TaskProgress>>,
@@ -795,7 +799,7 @@ struct NslApp {
     orphan_cleanup_result: Option<Receiver<std::result::Result<(usize, usize), String>>>,
     workspace_cleanup_confirm: bool,
     workspace_cleanup_result: Option<Receiver<std::result::Result<usize, String>>>,
-    reload_result: Option<Receiver<std::result::Result<Vec<library::GameFile>, String>>>,
+    reload_result: Option<Receiver<std::result::Result<LibraryReload, String>>>,
     reload_dirty: bool,
     rename_preview: Option<(String, String)>,
     bulk_rename_preview: Option<Vec<(String, String)>>,

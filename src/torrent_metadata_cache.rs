@@ -185,4 +185,36 @@ mod tests {
         let second = next.lock_for(key);
         assert!(Arc::ptr_eq(&first, &second));
     }
+    #[test]
+    fn stage91_cache_entry_limit_eviction_and_expiry_preserve_unknown_files() {
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        let cache = MetadataCache::new(&downloads);
+        let dir = cache.root.as_ref().unwrap();
+        let marker = dir.join("keep.txt");
+        fs::write(&marker, b"unrelated").unwrap();
+        for i in 0..MAX_ENTRIES {
+            fs::write(dir.join(format!("{i:040x}.torrent")), b"fixture").unwrap();
+        }
+        let old = dir.join(format!("{:040x}.torrent", 0));
+        let past = SystemTime::now() - TTL - Duration::from_secs(1);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(past))
+            .unwrap();
+        assert!(cache.read(&format!("{:040x}", 0)).is_none());
+        let fresh = format!("{MAX_ENTRIES:040x}");
+        assert!(cache.store(&fresh, b"new fixture").is_some());
+        assert_eq!(cache.read(&fresh).unwrap(), b"new fixture");
+        let count = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("torrent"))
+            .count();
+        assert!(count <= MAX_ENTRIES);
+        assert_eq!(fs::read(marker).unwrap(), b"unrelated");
+    }
 }

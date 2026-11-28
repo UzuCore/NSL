@@ -394,7 +394,15 @@ impl NslApp {
             self.scan_result = None;
             self.scan_cancel = None;
             self.scan_progress = None;
+            let publication_index = std::mem::take(&mut self.scan_is_publication_index);
             match done {
+                Ok((n, _, cancelled, scan_errors)) if publication_index => {
+                    self.status = format!(
+                        "병합 결과 {n}개 반영 · 보류 {scan_errors}개{}",
+                        if cancelled { " · 취소됨" } else { "" }
+                    );
+                    self.start_reload();
+                }
                 Ok((n, removed, cancelled, scan_errors)) => {
                     self.last_scan_errors = scan_errors;
                     self.status = if cancelled {
@@ -465,16 +473,13 @@ impl NslApp {
         if let Some(done) = reload_done {
             self.reload_result = None;
             match done {
-                Ok(rows) => {
+                Ok((rows, stats)) => {
                     self.rows = rows;
+                    self.stats = stats;
                     self.catalog_owned = catalog_owned_summaries(&self.rows);
                     self.catalog_search_cache = None;
                     self.cached_screenshot_selection = None;
                     self.rows_generation = self.rows_generation.wrapping_add(1);
-                    match self.db.stats() {
-                        Ok(stats) => self.stats = stats,
-                        Err(error) => self.status = format!("DB 통계를 읽지 못했습니다: {error}"),
-                    }
                     if self.view_mode == "grid" && self.selected.is_none() {
                         self.selected = library::visible(&self.rows, &self.search_committed)
                             .filter(|row| self.row_matches_current_filter(row))
@@ -681,10 +686,7 @@ impl NslApp {
             }
         }
         self.poll_missing_update_audit(ctx);
-        if self.batch_rescan_pending && self.scan_result.is_none() {
-            self.batch_rescan_pending = false;
-            self.start_scan(true);
-        }
+        self.poll_batch_rescan(ctx);
         let update_check_done = poll_background(&self.update_check_result, "update check");
         if let Some(done) = update_check_done {
             self.update_check_result = None;

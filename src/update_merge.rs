@@ -197,6 +197,14 @@ fn output_for_dlc(
     ))
 }
 
+pub(crate) fn expected_update_output(
+    original: &Path,
+    base_id: &str,
+    version: i64,
+) -> Result<PathBuf> {
+    Ok(output_for_game(original, base_id, version)?.0)
+}
+
 /// Exact output identity for a native DLC merge. Safe batch cleanup must
 /// validate every candidate against this complete ID/version/extension path,
 /// never a filename prefix alone.
@@ -371,7 +379,7 @@ fn preflight_input_cnmts(
     dlc_id: Option<&str>,
     required_version: i64,
     control: &MergeControl,
-) -> Result<Vec<CnmtInfo>> {
+) -> Result<(Vec<CnmtInfo>, Vec<CnmtInfo>)> {
     control.ensure_running()?;
     let prod_keys = scanner::prod_keys().context("CNMT 검사에 필요한 키 파일이 없습니다")?;
     let workspace = tempfile::Builder::new()
@@ -403,7 +411,7 @@ fn preflight_input_cnmts(
         dlc_id,
         required_version,
     )?;
-    Ok(original_cnmts)
+    Ok((original_cnmts, patch_cnmts))
 }
 
 fn compression_options() -> CompressOptions {
@@ -811,6 +819,133 @@ fn merge_verified_package_controlled(
     )
 }
 
+/// Verify every required non-delta CNMT content exists exactly once, has
+/// the declared decoded length and (for NCZ) a valid bounded layout. Reuse
+/// the same parsed entry index, without extracting or inflating payloads.
+fn validate_package_inventory(
+    package: &Path,
+    entries: &[nsrp_core::ops::container::ContainerEntry],
+    cnmts: &[CnmtInfo],
+    control: &MergeControl,
+) -> Result<()> {
+    use std::collections::HashMap;
+    let mut indexed = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry.name.to_ascii_lowercase();
+        if let Some(previous) = indexed.insert(name, entry) {
+            anyhow::ensure!(previous == entry, "Ambiguous package entry: {}", entry.name);
+        }
+    }
+    let mut reader = std::io::BufReader::new(File::open(package)?);
+    let mut lengths = HashMap::<String, u64>::new();
+    for cnmt in cnmts.iter().filter(|c| {
+        matches!(
+            c.meta_type,
+            ContentMetaType::Base | ContentMetaType::Update | ContentMetaType::Dlc
+        )
+    }) {
+        for part in cnmt.contents.iter().filter(|part| part.content_type != 6) {
+            control.ensure_running()?;
+            let id = part.nca_id.to_ascii_lowercase();
+            let actual = if let Some(size) = lengths.get(&id) {
+                *size
+            } else {
+                let raw = indexed.get(&format!("{id}.nca"));
+                let compressed = indexed.get(&format!("{id}.ncz"));
+                let size = match (raw, compressed) {
+                    (Some(entry), None) => entry.size,
+                    (None, Some(entry)) => {
+                        nsrp_core::formats::ncz_stream::validate_ncz_region_layout(
+                            &mut reader,
+                            entry.offset,
+                            entry.size,
+                        )
+                        .with_context(|| format!("Invalid NCZ layout: {id}"))?
+                    }
+                    _ => anyhow::bail!("Missing or ambiguous required package content: {id}"),
+                };
+                lengths.insert(id.clone(), size);
+                size
+            };
+            anyhow::ensure!(actual == part.size, "Package content length mismatch: {id}");
+        }
+    }
+    Ok(())
+}
+
+/// For already-completed local batches, choose a published predecessor only
+/// if its decoded metadata contains the original and every other prior
+/// published result. Never silently choose one of two divergent branches.
+pub(crate) type PriorContentRequirement = (String, Option<String>, i64);
+
+pub(crate) fn cumulative_merge_source(
+    original: &Path,
+    predecessors: &[PathBuf],
+    required: &[PriorContentRequirement],
+    control: &MergeControl,
+) -> Result<PathBuf> {
+    if predecessors.is_empty() {
+        anyhow::ensure!(
+            required.is_empty(),
+            "Missing verified previous merge result"
+        );
+        return Ok(original.to_path_buf());
+    }
+    let parent = original
+        .parent()
+        .context("Missing original parent")?
+        .canonicalize()?;
+    let original_path = original.canonicalize()?;
+    let keys = scanner::prod_keys().context("Missing package verification keys")?;
+    let work = tempfile::tempdir()?;
+    let tool = work.path().join("_external_tool_disabled.exe");
+    let (_, base, _) = cnmt::discover_game_metadata(
+        original,
+        &work.path().join("base"),
+        &tool,
+        &keys,
+        &control.cancelled,
+    )?;
+    let mut candidates = Vec::new();
+    for (index, path) in predecessors.iter().enumerate() {
+        control.ensure_running()?;
+        let canonical = path.canonicalize()?;
+        anyhow::ensure!(
+            canonical.parent() == Some(parent.as_path())
+                && canonical != original_path
+                && fs::symlink_metadata(path)?.file_type().is_file(),
+            "Invalid previous merge output path"
+        );
+        let (entries, metadata, _) = cnmt::discover_game_metadata(
+            path,
+            &work.path().join(format!("prior-{index}")),
+            &tool,
+            &keys,
+            &control.cancelled,
+        )?;
+        ensure_existing_content_preserved(&base, &metadata)?;
+        validate_package_inventory(path, &entries, &metadata, control)?;
+        candidates.push((path, metadata));
+    }
+    for (path, metadata) in &candidates {
+        let all_completed = required.iter().all(|(base, dlc, version)| {
+            if let Some(id) = dlc {
+                validate_dlc_cnmts(metadata, base, id, *version).is_ok()
+            } else {
+                validate_selected_cnmts(metadata, base, *version).is_ok()
+            }
+        });
+        if all_completed
+            && candidates
+                .iter()
+                .all(|(_, prior)| ensure_existing_content_preserved(prior, metadata).is_ok())
+        {
+            return Ok((*path).clone());
+        }
+    }
+    anyhow::bail!("Published update and DLC outputs have diverged; choose one verified cumulative package before continuing")
+}
+
 fn input_stamp(path: &Path) -> Result<(PathBuf, u64, std::time::SystemTime)> {
     let canonical = path.canonicalize()?;
     let info = fs::metadata(&canonical)?;
@@ -855,7 +990,8 @@ fn merge_verified_package_target_controlled(
     // Fail closed on mismatched, unreadable, stale or mixed CNMT inputs
     // before allocating merge output, cleaning workspaces or copying NCAs.
     control.stage("입력 파일 CNMT 호환성 검증");
-    let prior = preflight_input_cnmts(original, patch, base_id, dlc_id, wanted_version, control)?;
+    let (prior, incoming) =
+        preflight_input_cnmts(original, patch, base_id, dlc_id, wanted_version, control)?;
     let parent = destination.parent().context("원본 게임 폴더 없음")?;
     // Only a dead, locked-marker-free workspace for this exact destination
     // may be reclaimed. Do this before the free-space preflight: a crashed
@@ -1041,7 +1177,7 @@ fn merge_verified_package_target_controlled(
     // as new as the requested version. Unsupported crypto/rights layouts
     // fail closed, never fall back to filename inference.
     control.stage("완성된 병합 파일 CNMT 검증");
-    let (_, verified, _) = cnmt::discover_game_metadata(
+    let (entries, verified, _) = cnmt::discover_game_metadata(
         &produced,
         &work.path().join("verify"),
         &disabled_tool,
@@ -1055,6 +1191,8 @@ fn merge_verified_package_target_controlled(
         validate_selected_cnmts(&verified, base_id, wanted_version)?;
     }
     ensure_existing_content_preserved(&prior, &verified)?;
+    ensure_existing_content_preserved(&incoming, &verified)?;
+    validate_package_inventory(&produced, &entries, &verified, control)?;
     control.ensure_running()?;
     anyhow::ensure!(
         input_stamp(original)? == original_stamp && input_stamp(patch)? == patch_stamp,
@@ -1154,11 +1292,23 @@ fn merge_or_recover_target_controlled(
         output_for_game(original, base_id, version)?
     };
     if destination.is_file() {
+        anyhow::ensure!(
+            fs::symlink_metadata(&destination)?.file_type().is_file()
+                && destination.canonicalize()?.parent()
+                    == Some(
+                        destination
+                            .parent()
+                            .context("Missing output parent")?
+                            .canonicalize()?
+                            .as_path()
+                    ),
+            "Recovered output is not a regular sibling file"
+        );
         control.stage("기존 병합 결과 CNMT 재검증");
         let keys = scanner::prod_keys().context("병합 결과 검증을 위한 prod.keys 없음")?;
         let work = tempfile::tempdir()?;
         let disabled_tool = work.path().join("_nsl_external_tool_disabled.exe");
-        let (_, cnmts, _) = cnmt::discover_game_metadata(
+        let (entries, cnmts, _) = cnmt::discover_game_metadata(
             &destination,
             &work.path().join("verify"),
             &disabled_tool,
@@ -1173,14 +1323,11 @@ fn merge_or_recover_target_controlled(
             validate_selected_cnmts(&cnmts, base_id, version)
                 .context("동일 이름의 기존 파일이 요청한 병합 결과와 일치하지 않습니다")?;
         }
-        let (_, prior, _) = cnmt::discover_game_metadata(
-            original,
-            &work.path().join("verify_original"),
-            &disabled_tool,
-            &keys,
-            &control.cancelled,
-        )?;
+        let (prior, incoming) =
+            preflight_input_cnmts(original, patch, base_id, dlc_id, version, control)?;
         ensure_existing_content_preserved(&prior, &cnmts)?;
+        ensure_existing_content_preserved(&incoming, &cnmts)?;
+        validate_package_inventory(&destination, &entries, &cnmts, control)?;
         match format {
             OutputKind::Nsz => {
                 let index = nsrp_core::formats::pfs0::Pfs0Index::parse(&destination)?;
@@ -1624,5 +1771,56 @@ mod tests {
                 .is_err()
         );
         assert!(ensure_existing_content_preserved(&prior, &[new, dlc]).is_err());
+    }
+    #[test]
+    fn stage90_package_inventory_requires_exact_content_lengths_and_rejects_missing_entries() {
+        use nsrp_core::ops::container::ContainerEntry;
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("fixture.nsp");
+        fs::write(&package, [0u8; 64]).unwrap();
+        let id = "ab".repeat(16);
+        let cnmts = [CnmtInfo {
+            cnmt_nca_name: "meta.cnmt.nca".into(),
+            title_id: "0100111122220000".into(),
+            version: 0,
+            meta_type: ContentMetaType::Base,
+            required_system_version: 0,
+            raw: vec![],
+            contents: vec![cnmt::CnmtContent {
+                hash: [0; 32],
+                nca_id: id.clone(),
+                size: 64,
+                content_type: 0,
+            }],
+        }];
+        let entry = ContainerEntry {
+            name: format!("{id}.nca"),
+            offset: 0,
+            size: 64,
+        };
+        let control = MergeControl::default();
+        assert!(validate_package_inventory(
+            &package,
+            std::slice::from_ref(&entry),
+            &cnmts,
+            &control
+        )
+        .is_ok());
+        assert!(validate_package_inventory(&package, &[], &cnmts, &control).is_err());
+        let short = ContainerEntry {
+            size: 63,
+            ..entry.clone()
+        };
+        assert!(validate_package_inventory(&package, &[short], &cnmts, &control).is_err());
+        let bad = ContainerEntry {
+            name: format!("{id}.ncz"),
+            offset: 0,
+            size: 64,
+        };
+        assert!(
+            validate_package_inventory(&package, std::slice::from_ref(&bad), &cnmts, &control)
+                .is_err()
+        );
+        assert!(validate_package_inventory(&package, &[entry, bad], &cnmts, &control).is_err());
     }
 }

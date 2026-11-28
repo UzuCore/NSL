@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -82,6 +82,7 @@ fn validate_job_identity(job: &SavedJob) -> Result<()> {
         job.name.chars().count() <= 512
             && job.expected_file_size > 0
             && job.original_size > 0
+            && (0..=i64::from(u32::MAX)).contains(&job.expected_version)
             && !job.engine_key.is_empty()
             && job.engine_key.len() <= 256,
         "일괄 작업 기록의 파일 크기 또는 작업 정보가 올바르지 않습니다"
@@ -179,6 +180,17 @@ pub(crate) fn save(base_dir: &Path, batch: &UpdateBatch) -> Result<()> {
         bytes.len() as u64 <= MAX_MANIFEST_BYTES,
         "일괄 업데이트 기록이 너무 큽니다"
     );
+    if let Ok(existing) = fs::File::open(&file) {
+        let mut old = Vec::new();
+        if existing
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut old)
+            .is_ok()
+            && old == bytes
+        {
+            return Ok(());
+        }
+    }
     let mut staged = tempfile::Builder::new()
         .prefix(".nsl-batch-")
         .suffix(".json.tmp")
@@ -196,16 +208,23 @@ pub(crate) fn save(base_dir: &Path, batch: &UpdateBatch) -> Result<()> {
 
 fn read_manifest(base_dir: &Path) -> Result<Option<Manifest>> {
     let path = manifest_file(base_dir);
-    let metadata = match fs::metadata(&path) {
-        Ok(metadata) => metadata,
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    let metadata = file.metadata()?;
     anyhow::ensure!(
-        metadata.len() <= MAX_MANIFEST_BYTES,
-        "일괄 업데이트 기록 크기가 안전 한도를 초과했습니다"
+        metadata.is_file() && metadata.len() <= MAX_MANIFEST_BYTES,
+        "일괄 작업 기록 크기가 안전 한도를 초과했습니다"
     );
-    let manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+        "일괄 작업 기록 읽기 한도 초과"
+    );
+    let manifest: Manifest = serde_json::from_slice(&bytes)
         .context("일괄 업데이트 작업 기록 형식이 올바르지 않습니다")?;
     anyhow::ensure!(
         matches!(manifest.version, 1 | SCHEMA_VERSION),
@@ -527,5 +546,63 @@ mod tests {
         assert!(save(dir.path(), &invalid_save).is_err());
         assert_eq!(fs::read(manifest_file(dir.path())).unwrap(), trusted_bytes);
         assert_eq!(fs::read(&source).unwrap(), b"stage25 untouched original");
+    }
+    #[test]
+    fn stage80_manifest_rejects_unrepresentable_version_without_replacing_valid_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut batch = example_batch(dir.path());
+        save(dir.path(), &batch).unwrap();
+        let path = manifest_file(dir.path());
+        let bytes = fs::read(&path).unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        save(dir.path(), &batch).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        batch.rows[0].job.as_mut().unwrap().expected_version = i64::from(u32::MAX) + 1;
+        assert!(save(dir.path(), &batch).is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn stage84_local_predecessors_wait_for_update_and_reject_forged_result_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut updates = example_batch(dir.path());
+        let mut dlcs = example_batch(dir.path());
+        dlcs.kind = BatchKind::Dlc;
+        dlcs.rows[0].dlc_id = Some("0100D2C0115B7001".into());
+        dlcs.rows[0].job.as_mut().unwrap().expected_version = 0;
+        let original = updates.rows[0].original_path.clone();
+        let title = updates.rows[0].title_id.clone();
+        let version = updates.rows[0].job.as_ref().unwrap().expected_version;
+        let update = updates.rows[0].job.as_mut().unwrap();
+        update.transfer_finished = true;
+        update.status = UpdateBatchJobStatus::Queued;
+        assert!(
+            crate::app::update_batch::local_merge_predecessors(&dlcs, 0, None, Some(&updates))
+                .unwrap()
+                .is_none()
+        );
+        let exact =
+            crate::update_merge::expected_update_output(&original, &title, version).unwrap();
+        updates.rows[0].job.as_mut().unwrap().status = UpdateBatchJobStatus::Merged(exact.clone());
+        assert_eq!(
+            crate::app::update_batch::local_merge_predecessors(&dlcs, 0, None, Some(&updates))
+                .unwrap(),
+            Some(vec![exact])
+        );
+        updates.rows[0].job.as_mut().unwrap().status =
+            UpdateBatchJobStatus::Merged(dir.path().join("arbitrary.nsz"));
+        assert!(
+            crate::app::update_batch::local_merge_predecessors(&dlcs, 0, None, Some(&updates))
+                .is_err()
+        );
+        let exact =
+            crate::update_merge::expected_dlc_output(&original, &title, "0100D2C0115B7001", 0)
+                .unwrap();
+        dlcs.rows[0].job.as_mut().unwrap().status = UpdateBatchJobStatus::Merged(exact.clone());
+        assert_eq!(
+            crate::app::update_batch::local_merge_predecessors(&updates, 0, None, Some(&dlcs))
+                .unwrap(),
+            Some(vec![exact])
+        );
     }
 }

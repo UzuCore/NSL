@@ -285,15 +285,21 @@ impl Database {
         Ok(())
     }
     pub fn stats(&self) -> Result<LibraryStats> {
-        let conn = self.connect()?;
+        Self::stats_from_conn(&self.connect()?)
+    }
+
+    fn stats_from_conn(conn: &Connection) -> Result<LibraryStats> {
+        // One aggregate pass per table, not five independent full scans.
         Ok(conn.query_row(
-            "SELECT
-                (SELECT COUNT(*) FROM game_files),
-                (SELECT COALESCE(SUM(size), 0) FROM game_files),
-                (SELECT COUNT(*) FROM file_contents WHERE content_type='base'),
-                (SELECT COUNT(*) FROM file_contents WHERE content_type='update'),
-                (SELECT COUNT(*) FROM file_contents WHERE content_type='dlc'),
-                (SELECT COUNT(*) FROM title_db)",
+            "WITH files AS (
+                SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS bytes FROM game_files
+             ), contents AS (
+                SELECT COALESCE(SUM(content_type='base'),0) AS bases,
+                       COALESCE(SUM(content_type='update'),0) AS updates,
+                       COALESCE(SUM(content_type='dlc'),0) AS dlcs FROM file_contents
+             )
+             SELECT files.n, files.bytes, contents.bases, contents.updates, contents.dlcs,
+                    (SELECT COUNT(*) FROM title_db) FROM files CROSS JOIN contents",
             [],
             |row| {
                 Ok(LibraryStats {
@@ -355,8 +361,24 @@ impl Database {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub fn files(&self, name_mode: &str) -> Result<Vec<GameFile>> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let snapshot = conn.transaction()?;
+        Self::files_from_conn(&snapshot, name_mode)
+    }
+
+    /// List and statistics must represent the same committed revision even
+    /// while a scanner or title-database import is writing concurrently.
+    pub fn files_and_stats(&self, name_mode: &str) -> Result<(Vec<GameFile>, LibraryStats)> {
+        let mut conn = self.connect()?;
+        let snapshot = conn.transaction()?;
+        let files = Self::files_from_conn(&snapshot, name_mode)?;
+        let stats = Self::stats_from_conn(&snapshot)?;
+        Ok((files, stats))
+    }
+
+    fn files_from_conn(conn: &Connection, name_mode: &str) -> Result<Vec<GameFile>> {
         let mut stmt = conn.prepare("SELECT gf.id,gf.path,gf.filename,gf.size,COALESCE(gf.file_type,''),COALESCE(gf.nacp_ko,''),COALESCE(gf.nacp_en,''),COALESCE(gf.nacp_ja,''),fc.title_id,COALESCE(fc.version,0),COALESCE(fc.content_type,'unknown'),COALESCE(fc.source,'none') FROM game_files gf LEFT JOIN file_contents fc ON gf.path=fc.path ORDER BY gf.path")?;
         let raw = stmt.query_map([], |r| {
             Ok((
@@ -380,16 +402,9 @@ impl Database {
         let mut file_data = HashMap::new();
         for record in raw {
             let (id, path, filename, size, file_type, ko, en, ja, c) = record?;
-            file_data.entry(path.clone()).or_insert((
-                id,
-                path.clone(),
-                filename,
-                size,
-                file_type,
-                ko,
-                en,
-                ja,
-            ));
+            file_data
+                .entry(path.clone())
+                .or_insert((id, filename, size, file_type, ko, en, ja));
             if c.title_id.is_some() || c.kind != "unknown" {
                 by_path.entry(path).or_default().push(c);
             }
@@ -420,7 +435,6 @@ impl Database {
         }
         drop(tstmt);
         drop(stmt);
-        drop(conn);
         let mut groups: HashMap<String, Group> = HashMap::new();
         for cs in by_path.values() {
             for c in cs {
@@ -455,9 +469,14 @@ impl Database {
                 }
             }
         }
-        let mut result = Vec::new();
-        for (path, (id, _, filename, size, file_type, ko, en, ja)) in file_data {
-            let cs = by_path.get(&path).cloned().unwrap_or_default();
+        // Many standalone DLC/update rows share the same family. Build the
+        // sorted display lists once per family, then clone only what the
+        // public row model needs. Also move the content vector, not clone it.
+        type DlcList = Vec<(String, String)>;
+        let mut dlc_views = HashMap::<String, (DlcList, DlcList)>::new();
+        let mut result = Vec::with_capacity(file_data.len());
+        for (path, (id, filename, size, file_type, ko, en, ja)) in file_data {
+            let cs = by_path.remove(&path).unwrap_or_default();
             let best = cs
                 .iter()
                 .find(|c| c.kind == "base")
@@ -535,30 +554,36 @@ impl Database {
                     }
                 }
             };
-            let mut owned_dlcs = Vec::new();
-            let mut missing_dlcs = Vec::new();
-            let owned = g.map(|x| &x.dlcs);
-            for dlc_tid in db_dlcs.get(&base).into_iter().flatten() {
-                let name = titles
-                    .get(dlc_tid)
-                    .map(|x| x.name.clone())
-                    .filter(|x| !x.is_empty())
-                    .unwrap_or_else(|| "Unknown DLC".into());
-                if owned.map(|s| s.contains(dlc_tid)).unwrap_or(false) {
-                    owned_dlcs.push((dlc_tid.clone(), name))
-                } else {
-                    missing_dlcs.push((dlc_tid.clone(), name))
-                }
-            }
-            if let Some(owned) = owned {
-                for tid in owned {
-                    if !db_dlcs.get(&base).map(|v| v.contains(tid)).unwrap_or(false) {
-                        owned_dlcs.push((tid.clone(), "Unknown DLC (DB 미등록)".into()));
+            let (owned_dlcs, missing_dlcs) = dlc_views
+                .entry(base.clone())
+                .or_insert_with(|| {
+                    let mut owned_dlcs = Vec::new();
+                    let mut missing_dlcs = Vec::new();
+                    let owned = g.map(|x| &x.dlcs);
+                    for dlc_tid in db_dlcs.get(&base).into_iter().flatten() {
+                        let name = titles
+                            .get(dlc_tid)
+                            .map(|x| x.name.clone())
+                            .filter(|x| !x.is_empty())
+                            .unwrap_or_else(|| "Unknown DLC".into());
+                        if owned.map(|s| s.contains(dlc_tid)).unwrap_or(false) {
+                            owned_dlcs.push((dlc_tid.clone(), name))
+                        } else {
+                            missing_dlcs.push((dlc_tid.clone(), name))
+                        }
                     }
-                }
-            }
-            owned_dlcs.sort_by(|a, b| a.0.cmp(&b.0));
-            missing_dlcs.sort_by(|a, b| a.0.cmp(&b.0));
+                    if let Some(owned) = owned {
+                        for tid in owned {
+                            if !db_dlcs.get(&base).map(|v| v.contains(tid)).unwrap_or(false) {
+                                owned_dlcs.push((tid.clone(), "Unknown DLC (DB 미등록)".into()));
+                            }
+                        }
+                    }
+                    owned_dlcs.sort_by(|a, b| a.0.cmp(&b.0));
+                    missing_dlcs.sort_by(|a, b| a.0.cmp(&b.0));
+                    (owned_dlcs, missing_dlcs)
+                })
+                .clone();
             result.push(GameFile {
                 id,
                 path,
@@ -588,10 +613,13 @@ impl Database {
                 missing_dlcs,
             });
         }
-        result.sort_by_key(|x| x.title_name.to_lowercase());
+        result.sort_by_cached_key(|x| (x.title_name.to_lowercase(), x.id));
         Ok(result)
     }
     pub fn upsert_files(&self, files: &[FileRecord]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         // Reconcile legacy mixed-case and slash-style paths before inserting.
@@ -855,8 +883,9 @@ impl Database {
         Ok(out)
     }
     pub fn cached_file_records(&self) -> Result<HashMap<String, FileRecord>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare("SELECT path,filename,COALESCE(size,0),mtime,COALESCE(file_type,''),COALESCE(scan_folder,''),COALESCE(fast_hash,''),COALESCE(nacp_ko,''),COALESCE(nacp_en,''),COALESCE(nacp_ja,'') FROM game_files")?;
+        let mut conn = self.connect()?;
+        let snapshot = conn.transaction()?;
+        let mut stmt = snapshot.prepare("SELECT path,filename,COALESCE(size,0),mtime,COALESCE(file_type,''),COALESCE(scan_folder,''),COALESCE(fast_hash,''),COALESCE(nacp_ko,''),COALESCE(nacp_en,''),COALESCE(nacp_ja,'') FROM game_files")?;
         let mut records = HashMap::new();
         for row in stmt.query_map([], |r| {
             let path: String = r.get(0)?;
@@ -881,7 +910,7 @@ impl Database {
             let (path, record) = row?;
             records.insert(path, record);
         }
-        let mut stmt = conn.prepare("SELECT path,title_id,COALESCE(version,0),COALESCE(content_type,'unknown'),COALESCE(source,'none') FROM file_contents")?;
+        let mut stmt = snapshot.prepare("SELECT path,title_id,COALESCE(version,0),COALESCE(content_type,'unknown'),COALESCE(source,'none') FROM file_contents")?;
         for row in stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -1361,5 +1390,62 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1);
         assert_eq!(original, "Kept");
+    }
+    #[test]
+    fn stage88_library_snapshot_and_stats_match_during_concurrent_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path().join("library.db")).unwrap();
+        db.init().unwrap();
+        let writer = db.clone();
+        let handle = std::thread::spawn(move || {
+            for i in 0..32 {
+                let path = format!("C:/games/fixture-{i}.nsp");
+                writer
+                    .upsert_files(&[file_record(
+                        &path,
+                        "fixture.nsp",
+                        vec![content("0100D2C0115B6000", 0, "base")],
+                    )])
+                    .unwrap();
+            }
+        });
+        for _ in 0..32 {
+            let (files, stats) = db.files_and_stats("db").unwrap();
+            assert_eq!(stats.file_count, files.len() as i64);
+            assert_eq!(
+                stats.total_size,
+                files.iter().map(|file| file.size).sum::<i64>()
+            );
+            assert_eq!(
+                stats.base_count,
+                files.iter().filter(|file| file.has_base).count() as i64
+            );
+        }
+        handle.join().unwrap();
+        let (files, stats) = db.files_and_stats("db").unwrap();
+        assert_eq!(files.len(), 32);
+        assert_eq!(stats.file_count, 32);
+    }
+
+    #[test]
+    #[ignore = "read-only local SQLite backup; no live database mutation"]
+    fn stage88_library_reload_benchmark_read_only() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let temp = tempfile::tempdir()?;
+        let copy = temp.path().join("library.db");
+        backup_read_only(&root.join("library.db"), &copy)?;
+        let db = Database::open(copy)?;
+        let mut timings = Vec::new();
+        let mut count = 0;
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let (rows, stats) = db.files_and_stats("db")?;
+            assert_eq!(stats.file_count, rows.len() as i64);
+            count = rows.len();
+            timings.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        timings.sort_by(f64::total_cmp);
+        println!("STAGE88_DB_SNAPSHOT rows={count} repetitions=10 min_ms={:.2} median_ms={:.2} max_ms={:.2}", timings[0],(timings[4]+timings[5])/2.0,timings[9]);
+        Ok(())
     }
 }

@@ -60,6 +60,7 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
     let info = decrypt_header(&header, keys)?;
+    crate::formats::nca::validate_extraction_fs_hashes(&info)?;
     for section in &info.sections {
         if section
             .offset

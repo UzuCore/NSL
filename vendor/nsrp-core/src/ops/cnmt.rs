@@ -156,7 +156,13 @@ pub fn discover_game_metadata(
     }
 
     ensure!(!cancel.load(Ordering::Relaxed), "CNMT discovery cancelled");
-    let primary_cnmts = primary.unwrap_or_default();
+    let primary_cnmts = match primary {
+        Ok(cnmts) => cnmts,
+        Err(error) if crate::integrity::is_mismatch(&error) => {
+            return Err(error.context("Secure metadata integrity failed"));
+        }
+        Err(_) => Vec::new(),
+    };
     let all_entries = list_entries(container, false)?;
     let primary_meta_names = primary_entries
         .iter()
@@ -433,12 +439,17 @@ pub fn extract_and_parse_cnmts(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        if let Some(info) = native_keys
-            .as_ref()
-            .and_then(|keys| read_cnmt_from_container_entry(container, entry, keys, cancel).ok())
-        {
-            result.push(info);
-            continue;
+        if let Some(keys) = native_keys.as_ref() {
+            match read_cnmt_from_container_entry(container, entry, keys, cancel) {
+                Ok(info) => {
+                    result.push(info);
+                    continue;
+                }
+                Err(error) if crate::integrity::is_mismatch(&error) => {
+                    return Err(error.context("Native metadata integrity failed; fallback refused"));
+                }
+                Err(_) => {}
+            }
         }
         ensure!(!cancel.load(Ordering::Relaxed), "CNMT fallback cancelled");
         let nca_name = canonical_cnmt_nca_name(&entry.name)?;
@@ -476,12 +487,17 @@ fn extract_and_parse_cnmts_best_effort(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        if let Some(info) = native_keys
-            .as_ref()
-            .and_then(|keys| read_cnmt_from_container_entry(container, entry, keys, cancel).ok())
-        {
-            result.push(info);
-            continue;
+        if let Some(keys) = native_keys.as_ref() {
+            match read_cnmt_from_container_entry(container, entry, keys, cancel) {
+                Ok(info) => {
+                    result.push(info);
+                    continue;
+                }
+                Err(error) if crate::integrity::is_mismatch(&error) => {
+                    return Err(error.context("Native metadata integrity failed; fallback refused"));
+                }
+                Err(_) => {}
+            }
         }
         if cancel.load(Ordering::Relaxed) {
             bail!("CNMT fallback cancelled");
@@ -492,10 +508,12 @@ fn extract_and_parse_cnmts_best_effort(
         }
         let out_dir = temp_dir.join(format!("parsed_{}", sanitize(&entry.name)));
         let nca_name = canonical_cnmt_nca_name(&entry.name)?;
-        if let Ok(info) =
-            parse_cnmt_nca_file(&nca_path, &nca_name, &out_dir, hactool, prod_keys, cancel)
-        {
-            result.push(info);
+        match parse_cnmt_nca_file(&nca_path, &nca_name, &out_dir, hactool, prod_keys, cancel) {
+            Ok(info) => result.push(info),
+            Err(error) if crate::integrity::is_mismatch(&error) => {
+                return Err(error.context("Native metadata integrity failed"));
+            }
+            Err(_) => {}
         }
     }
     Ok(result)
@@ -510,12 +528,16 @@ pub fn parse_cnmt_nca_file(
     cancel: &AtomicBool,
 ) -> Result<CnmtInfo> {
     // No temporary plaintext or external process for supported CNMT NCAs.
-    if let Ok(keys) = KeySet::load_with_local_title_keys(prod_keys)
-        && let Ok(raw) =
-            read_cnmt_from_nca_region(nca_path, 0, fs::metadata(nca_path)?.len(), &keys)
-        && let Ok(info) = parse_cnmt(&raw, nca_name.to_owned())
-    {
-        return Ok(info);
+    if let Ok(keys) = KeySet::load_with_local_title_keys(prod_keys) {
+        match read_cnmt_from_nca_region(nca_path, 0, fs::metadata(nca_path)?.len(), &keys)
+            .and_then(|raw| parse_cnmt(&raw, nca_name.to_owned()))
+        {
+            Ok(info) => return Ok(info),
+            Err(error) if crate::integrity::is_mismatch(&error) => {
+                return Err(error.context("Native metadata integrity failed; fallback refused"));
+            }
+            Err(_) => {}
+        }
     }
     let _ = fs::remove_dir_all(out_dir);
     fs::create_dir_all(out_dir)?;

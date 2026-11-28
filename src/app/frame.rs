@@ -358,6 +358,16 @@ impl NslApp {
             }
         }
         let active_tasks = [
+            (
+                self.local_merge_group.is_some()
+                    || self
+                        .update_batch
+                        .iter()
+                        .chain(self.dlc_batch.iter())
+                        .flat_map(|batch| &batch.rows)
+                        .any(|row| row.job.as_ref().is_some_and(|job| job.verifying.is_some())),
+                "로컬 콘텐츠 병합",
+            ),
             (self.scan_result.is_some(), "게임 파일 스캔"),
             (self.titledb_result.is_some(), "타이틀 DB 작업"),
             (self.media_result.is_some(), "미디어 수집"),

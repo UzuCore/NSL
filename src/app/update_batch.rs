@@ -749,8 +749,10 @@ impl NslApp {
                 let Some(job) = &row.job else {
                     continue;
                 };
-                if row.original_type.eq_ignore_ascii_case("nsz")
-                    && job.transfer_finished
+                if matches!(
+                    row.original_type.to_ascii_lowercase().as_str(),
+                    "nsp" | "nsz" | "xci" | "xcz"
+                ) && job.transfer_finished
                     && matches!(job.status, Status::Queued | Status::Downloading)
                     && job.merge_control.is_none()
                     && job.expected_file_size > 0
@@ -886,7 +888,12 @@ impl NslApp {
                     .into_iter()
                     .map(|input| input.patch)
                     .collect::<Vec<_>>();
-                update_merge::merge_local_nsz_group(&source, &base_id, &patches, &worker_control)
+                update_merge::merge_local_package_group(
+                    &source,
+                    &base_id,
+                    &patches,
+                    &worker_control,
+                )
             })()
             .map_err(|error| error.to_string());
             let _ = tx.send(result);

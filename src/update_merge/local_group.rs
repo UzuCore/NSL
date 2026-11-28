@@ -11,16 +11,14 @@ pub(crate) struct LocalPatchInput {
     pub(crate) version: i64,
 }
 
-pub(crate) fn merge_local_nsz_group(
+pub(crate) fn merge_local_package_group(
     original: &Path,
     base_id: &str,
     inputs: &[LocalPatchInput],
     control: &MergeControl,
 ) -> Result<Option<PathBuf>> {
     control.ensure_running()?;
-    if !(2..=MAX_LOCAL_GROUP).contains(&inputs.len())
-        || OutputKind::from_path(original)? != OutputKind::Nsz
-    {
+    if !(2..=MAX_LOCAL_GROUP).contains(&inputs.len()) {
         return Ok(None);
     }
     let Some(last) = inputs
@@ -30,7 +28,7 @@ pub(crate) fn merge_local_nsz_group(
     else {
         return Ok(None);
     };
-    let (destination, _) = output_for_dlc(
+    let (destination, output_kind) = output_for_dlc(
         original,
         base_id,
         last.dlc_id.as_deref().unwrap(),
@@ -43,6 +41,7 @@ pub(crate) fn merge_local_nsz_group(
     let mut seen = std::collections::HashSet::from([original_stamp.0.clone()]);
     let mut ids = std::collections::HashSet::new();
     let mut stamps = Vec::with_capacity(inputs.len());
+    let mut physical_bytes = original_stamp.1;
     let mut needed = original_stamp
         .1
         .saturating_mul(2)
@@ -62,6 +61,7 @@ pub(crate) fn merge_local_nsz_group(
                 && seen.insert(stamp.0.clone()),
             "Duplicate or linked local input"
         );
+        physical_bytes = physical_bytes.saturating_add(stamp.1);
         needed = needed.saturating_add(stamp.1.saturating_mul(if format == OutputKind::Nsz {
             2
         } else {
@@ -113,6 +113,21 @@ pub(crate) fn merge_local_nsz_group(
         validate_package_inventory(&input.path, &entries, &cnmts, control)?;
         incoming.push(cnmts);
     }
+    let mut declared = std::collections::HashMap::new();
+    for entry in prior
+        .iter()
+        .chain(incoming.iter().flatten())
+        .flat_map(|cnmt| &cnmt.contents)
+        .filter(|c| c.content_type != 6)
+    {
+        let value = (entry.hash, entry.size, entry.content_type);
+        if let Some(previous) = declared.insert(entry.nca_id.to_ascii_lowercase(), value) {
+            anyhow::ensure!(
+                previous == value,
+                "Conflicting shared local content identity"
+            );
+        }
+    }
     let validate = |path: &Path, verify_dir: &Path| -> Result<()> {
         control.ensure_running()?;
         let stamp = input_stamp(path)?;
@@ -162,6 +177,25 @@ pub(crate) fn merge_local_nsz_group(
         return Ok(Some(destination));
     }
     reap_dead_merge_workspaces(parent, &destination)?;
+    if output_kind != OutputKind::Nsz {
+        let mut logical = physical_bytes;
+        for item in prior
+            .iter()
+            .chain(incoming.iter().flatten())
+            .flat_map(|cnmt| &cnmt.contents)
+        {
+            logical = logical.saturating_add(item.size);
+        }
+        // Conservative headroom on both the destination and NativeWork
+        // volume. These estimates are not reservations; I/O still fails closed.
+        needed = logical.saturating_mul(3).saturating_add(512 * 1024 * 1024);
+        let scratch = nsrp_core::workspace::temp_workspace("nsl_group_space_")?;
+        anyhow::ensure!(
+            fs2::available_space(scratch.path())?
+                >= logical.saturating_mul(2).saturating_add(256 * 1024 * 1024),
+            "Insufficient native group workspace space"
+        );
+    }
     anyhow::ensure!(
         fs2::available_space(parent)? >= needed,
         "Insufficient space for local group merge"
@@ -171,17 +205,33 @@ pub(crate) fn merge_local_nsz_group(
         .tempdir_in(parent)?;
     let _lock = hold_merge_workspace_lock(work.path(), &destination)?;
     let mut keys = KeySet::load_with_local_title_keys(&keys_path)?;
-    let Some(produced) = fast_nsz::compose_local_group(
-        original,
-        inputs,
-        &prior,
-        &incoming,
-        work.path(),
-        &mut keys,
-        control,
-    )?
-    else {
-        return Ok(None);
+    let produced = if output_kind == OutputKind::Nsz {
+        let Some(produced) = fast_nsz::compose_local_group(
+            original,
+            inputs,
+            &prior,
+            &incoming,
+            work.path(),
+            &mut keys,
+            control,
+        )?
+        else {
+            return Ok(None);
+        };
+        produced
+    } else {
+        let sources = std::iter::once(original.to_path_buf())
+            .chain(inputs.iter().map(|p| p.path.clone()))
+            .collect::<Vec<_>>();
+        compose_native_sources(
+            &sources,
+            output_kind,
+            work.path(),
+            &disabled,
+            &keys_path,
+            &mut keys,
+            control,
+        )?
     };
     control.stage("로컬 통합 병합 최종 검증");
     validate(&produced, &meta.path().join("verify"))?;

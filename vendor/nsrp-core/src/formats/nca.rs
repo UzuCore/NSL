@@ -57,6 +57,26 @@ pub struct CryptoSpan {
     pub counter: [u8; 16],
 }
 
+/// Read-only NCA3 inspection checks declared descriptor digests before
+/// filtering sections or deciding that a filesystem layout is unsupported.
+pub(crate) fn validate_extraction_fs_hashes(info: &NcaInfo) -> Result<()> {
+    if &info.decrypted_header[0x200..0x204] != b"NCA3" {
+        return Ok(());
+    }
+    for section in &info.sections {
+        let fs_at = 0x400 + section.index * 0x200;
+        let hash_at = 0x280 + section.index * 32;
+        let expected = &info.decrypted_header[hash_at..hash_at + 32];
+        if expected.iter().any(|&b| b != 0) {
+            crate::integrity::require_match(
+                expected == Sha256::digest(&info.decrypted_header[fs_at..fs_at + 0x200]).as_slice(),
+                "NCA3 filesystem header digest mismatch",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo> {
     if encrypted_header.len() < NCA_XTS_HEADER_SIZE {
         bail!("NCA header is too short");
@@ -673,6 +693,33 @@ mod tests {
             &with_title_key,
         )?);
         assert_eq!(std::fs::read(target)?, retail_header);
+        Ok(())
+    }
+    #[test]
+    fn stage191_declared_nca3_fs_digest_mismatch_is_not_unsupported_layout() -> Result<()> {
+        let mut raw = vec![0u8; NCA_XTS_HEADER_SIZE];
+        raw[0x200..0x204].copy_from_slice(b"NCA3");
+        let mut info = NcaInfo {
+            decrypted_header: raw,
+            content_type: 1,
+            key_generation: 0,
+            key_area_index: 0,
+            rights_id: [0; 16],
+            sections: vec![NcaSection {
+                index: 0,
+                offset: 0xc00,
+                size: 0x200,
+                encryption_type: 1,
+                counter: [0; 16],
+            }],
+        };
+        validate_extraction_fs_hashes(&info)?;
+        let digest = Sha256::digest(&info.decrypted_header[0x400..0x600]);
+        info.decrypted_header[0x280..0x2a0].copy_from_slice(&digest);
+        validate_extraction_fs_hashes(&info)?;
+        info.decrypted_header[0x402] ^= 1;
+        let error = validate_extraction_fs_hashes(&info).unwrap_err();
+        assert!(crate::integrity::is_mismatch(&error));
         Ok(())
     }
 }

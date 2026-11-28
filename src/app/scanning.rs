@@ -219,6 +219,7 @@ impl NslApp {
             || self.orphan_cleanup_result.is_some()
             || self.media_result.is_some()
             || merge_active
+            || self.batch_journal_dirty
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;

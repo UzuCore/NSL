@@ -6868,6 +6868,16 @@ fn stage126_real_mixed_completed_jobs_scheduler() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires explicitly provided disposable local mixed package copies"]
 fn stage139_real_mixed_partial_failure_recovery() -> anyhow::Result<()> {
+    local_partial_failure_recovery(false)
+}
+
+#[test]
+#[ignore = "requires disposable local mixed package copies"]
+fn stage179_running_group_bad_input_falls_back_and_retries() -> anyhow::Result<()> {
+    local_partial_failure_recovery(true)
+}
+
+fn local_partial_failure_recovery(group_fault: bool) -> anyhow::Result<()> {
     use anyhow::Context;
     use update_batch::{UpdateBatchJob, UpdateBatchJobStatus as Status};
     let root = std::fs::canonicalize(std::env::var("NSL_MIXED_QA_ROOT")?)?;
@@ -6965,23 +6975,27 @@ fn stage139_real_mixed_partial_failure_recovery() -> anyhow::Result<()> {
     app.update_batch = u;
     app.dlc_batch = d;
     let started = std::time::Instant::now();
-    // An unreadable recovery journal blocks all new workers until repaired.
-    let journal = app.base_dir.join("batch-updates.json");
-    let saved = std::fs::read(&journal)?;
-    std::fs::write(&journal, b"bad private test journal")?;
-    app.poll_missing_update_audit(&ctx);
-    assert!(app
-        .update_batch
-        .iter()
-        .chain(app.dlc_batch.iter())
-        .flat_map(|b| &b.rows)
-        .all(|row| row.job.as_ref().unwrap().verifying.is_none()));
-    assert_eq!(std::fs::read(&journal)?, b"bad private test journal");
-    std::fs::write(&journal, saved)?;
-    app.batch_journal_retry_at = None;
+    if !group_fault {
+        // An unreadable recovery journal blocks all new workers until repaired.
+        let journal = app.base_dir.join("batch-updates.json");
+        let saved = std::fs::read(&journal)?;
+        std::fs::write(&journal, b"bad private test journal")?;
+        app.poll_missing_update_audit(&ctx);
+        assert!(app
+            .update_batch
+            .iter()
+            .chain(app.dlc_batch.iter())
+            .flat_map(|b| &b.rows)
+            .all(|row| row.job.as_ref().unwrap().verifying.is_none()));
+        assert_eq!(std::fs::read(&journal)?, b"bad private test journal");
+        std::fs::write(&journal, saved)?;
+        app.batch_journal_retry_at = None;
+    }
+    let mut observed_group = false;
     let mut retried = false;
     loop {
         app.poll_missing_update_audit(&ctx);
+        observed_group |= app.local_merge_group.is_some();
         let u = app.update_batch.as_ref().unwrap().rows[0]
             .job
             .as_ref()
@@ -7062,6 +7076,17 @@ fn stage139_real_mixed_partial_failure_recovery() -> anyhow::Result<()> {
             "mixed partial local scheduler timeout"
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if group_fault {
+        assert!(
+            observed_group,
+            "valid journal must start a real group before the bad input is detected"
+        );
+        assert!(app
+            .local_merge_group_excluded
+            .iter()
+            .any(|(base, path)| base == &id && path == &original));
+        println!("STAGE179_ACTUAL_GROUP_FALLBACK_PASS");
     }
     Ok(())
 }
@@ -7161,6 +7186,50 @@ fn stage160_real_local_group_single_publication_and_recovery() -> anyhow::Result
     app.update_batch = u;
     app.dlc_batch = d;
 
+    // Arm cancellation immediately after admission, before any result is
+    // consumed by the GUI scheduler. No new sibling may be published.
+    app.poll_missing_update_audit(&ctx);
+    app.local_merge_group
+        .as_ref()
+        .context("local group was not admitted")?
+        .control
+        .request_cancel();
+    let cancelled_at = std::time::Instant::now();
+    while app.local_merge_group.is_some() {
+        app.poll_missing_update_audit(&ctx);
+        anyhow::ensure!(
+            cancelled_at.elapsed().as_secs() < 60,
+            "group cancellation timeout"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(app
+        .update_batch
+        .iter()
+        .chain(app.dlc_batch.iter())
+        .flat_map(|b| &b.rows)
+        .all(|r| matches!(r.job.as_ref().unwrap().status, Status::Failed(_))));
+    assert_eq!(
+        std::fs::read_dir(private.path())?
+            .filter_map(Result::ok)
+            .filter(|e| e
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("nsz")))
+            .count(),
+        1
+    );
+    // Individually retry the update and DLC rows, then let the scheduler
+    // compose the valid ready inputs together.
+    assert!(app.retry_failed_batch_merge_row(0));
+    std::mem::swap(&mut app.update_batch, &mut app.dlc_batch);
+    assert!(app.retry_failed_batch_merge_row(0));
+    assert!(app.retry_failed_batch_merge_row(1));
+    std::mem::swap(&mut app.update_batch, &mut app.dlc_batch);
+    println!(
+        "STAGE180_GROUP_CANCEL_AND_ROW_RETRY_PASS elapsed_s={:.3}",
+        cancelled_at.elapsed().as_secs_f64()
+    );
     let started = std::time::Instant::now();
     let mut observed_group = false;
     let output = loop {
@@ -7255,6 +7324,43 @@ fn stage160_real_local_group_single_publication_and_recovery() -> anyhow::Result
     assert_eq!(
         update_manifest::restored_publication_paths(u.as_ref(), d.as_ref()),
         std::collections::HashSet::from([output.clone()])
+    );
+    // Use the real targeted publication-index worker with an isolated
+    // registered library root. It must insert exactly one package and
+    // retain the two seed records, not trigger a full library prune.
+    let original_rows = app.db.known_files()?;
+    app.folders = vec![private.path().to_string_lossy().into_owned()];
+    app.batch_index_paths = update_manifest::restored_publication_paths(u.as_ref(), d.as_ref());
+    let db_start = std::time::Instant::now();
+    app.poll_batch_rescan(&ctx);
+    let path = normalize_scan_path(&output);
+    loop {
+        let contents = app.db.file_contents(&path)?;
+        if contents
+            .iter()
+            .any(|c| c.content_type == "base" && c.title_id.as_deref() == Some(id.as_str()))
+        {
+            for wanted in [&first_id, &second_id] {
+                assert!(contents
+                    .iter()
+                    .any(|c| c.title_id.as_deref() == Some(wanted.as_str())
+                        && c.content_type == "dlc"));
+            }
+            break;
+        }
+        anyhow::ensure!(
+            db_start.elapsed().as_secs() < 90,
+            "group publication index timeout"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let now_rows = app.db.known_files()?;
+    assert_eq!(now_rows.len(), original_rows.len() + 1);
+    assert!(original_rows.keys().all(|p| now_rows.contains_key(p)));
+    println!(
+        "STAGE182_GROUP_PUBLICATION_DB_PASS added=1 retained={} elapsed_s={:.3}",
+        original_rows.len(),
+        db_start.elapsed().as_secs_f64()
     );
     println!("STAGE160_LOCAL_GROUP_PASS inputs=3 new_publications=1 final_bytes={} assembly_s={first_elapsed:.3} recovery_s={:.3}",std::fs::metadata(&output)?.len(),recovery.elapsed().as_secs_f64());
     Ok(())

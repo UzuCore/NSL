@@ -3305,7 +3305,7 @@ fn stage95_same_engine_repeated_transfer_cleanup() -> anyhow::Result<()> {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(6)
-        .clamp(1, 60);
+        .clamp(1, 300);
     for cycle in 0..cycles {
         let folder = format!("soak-{cycle:02}");
         let key = engine.start_download_selected(

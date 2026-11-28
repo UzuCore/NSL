@@ -31,7 +31,7 @@ const MERGE_WORK_MARKER: &str = ".nsl-merge-owner-v1";
 
 mod fast_nsz;
 mod local_group;
-pub(crate) use local_group::{merge_local_nsz_group, LocalPatchInput, MAX_LOCAL_GROUP};
+pub(crate) use local_group::{merge_local_package_group, LocalPatchInput, MAX_LOCAL_GROUP};
 
 /// Per-worker cancellation and measured per-stage progress. Unknown totals
 /// remain indeterminate instead of displaying a fabricated overall percent.
@@ -972,6 +972,140 @@ fn input_stamp(path: &Path) -> Result<(PathBuf, u64, std::time::SystemTime)> {
     Ok((canonical, info.len(), info.modified()?))
 }
 
+/// Existing native selected-content pipeline shared by one-patch and
+/// multi-patch composition. Only one final package is assembled.
+fn compose_native_sources(
+    sources: &[PathBuf],
+    format: OutputKind,
+    work: &Path,
+    disabled_tool: &Path,
+    prod_keys: &Path,
+    keys: &mut KeySet,
+    control: &MergeControl,
+) -> Result<PathBuf> {
+    let cancelled = &control.cancelled;
+    let options = MergeOptions {
+        output_format: MergeFormat::Nsp,
+        compress_after: false,
+        use_game_title: false,
+        decompression_threads: 2,
+        compression: compression_options(),
+    };
+    let mut logs = Vec::new();
+    let merged_outputs = if matches!(format, OutputKind::Xci | OutputKind::Xcz) {
+        // The CNMT selector already materializes only the required
+        // NCAs/tickets. Feed them straight into the native gamecard
+        // writer while its workspace is alive: do not also assemble a
+        // full-size NSP and do not decode the XCZ template a second time.
+        let xci_output = work.join("merged.xci");
+        control.measured_stage("XCI 콘텐츠 선택·병합");
+        merge::merge_packages_selected(
+            sources,
+            work,
+            true,
+            work,
+            disabled_tool,
+            prod_keys,
+            keys,
+            &options,
+            cancelled,
+            &mut |fraction| control.fraction(fraction),
+            &mut |line| {
+                if logs.len() < 100 {
+                    logs.push(line);
+                }
+            },
+            &mut |group| {
+                xci_merge::build_merged_xci_from_selected_files(
+                    group.prepared_base,
+                    group.files,
+                    &xci_output,
+                    group.cancel,
+                )?;
+                Ok(xci_output.clone())
+            },
+        )
+    } else {
+        control.measured_stage("NSP 콘텐츠 선택·병합");
+        merge::merge_packages(
+            sources,
+            work,
+            true,
+            work,
+            disabled_tool,
+            prod_keys,
+            keys,
+            &options,
+            cancelled,
+            &mut |fraction| control.fraction(fraction),
+            &mut |line| {
+                if logs.len() < 100 {
+                    logs.push(line);
+                }
+            },
+        )
+    }
+    .with_context(|| format!("NSRP CNMT 병합 실패: {}", logs.join(" | ")))?;
+    anyhow::ensure!(
+        merged_outputs.len() == 1,
+        "병합 출력이 게임별 단일 결과물이 아닙니다"
+    );
+    let merged_nsp = &merged_outputs[0];
+    let produced = match format {
+        OutputKind::Nsp => merged_nsp.clone(),
+        OutputKind::Nsz => {
+            control.measured_stage("NSZ 압축");
+            let target = work.join("compressed.nsz");
+            let stats = compress::compress_nsp(
+                merged_nsp,
+                &target,
+                keys,
+                &compression_options(),
+                cancelled,
+                &mut |fraction| control.fraction(fraction),
+                &mut |_| {},
+            )?;
+            anyhow::ensure!(
+                stats.ncz_count > 0,
+                "압축된 NCA가 없어 NSZ 출력을 게시할 수 없습니다"
+            );
+            target
+        }
+        OutputKind::Xci | OutputKind::Xcz => {
+            // `merge_packages_selected` already assembled this XCI
+            // directly from the selected raw content files.
+            let xci_output = merged_outputs[0].clone();
+            if format == OutputKind::Xci {
+                xci_output
+            } else {
+                control.measured_stage("XCZ 압축");
+                let target = work.join("compressed.xcz");
+                let opts = compression_options();
+                let stats = xcz::compress_xci(
+                    &xci_output,
+                    &target,
+                    keys,
+                    &XczOptions {
+                        level: opts.level,
+                        threads: opts.threads,
+                        block_mode: opts.block_mode,
+                        long_mode: opts.long_mode,
+                    },
+                    cancelled,
+                    &mut |fraction| control.fraction(fraction),
+                    &mut |_| {},
+                )?;
+                anyhow::ensure!(
+                    stats.ncz_count > 0,
+                    "압축된 NCA가 없어 XCZ 출력을 게시할 수 없습니다"
+                );
+                target
+            }
+        }
+    };
+    Ok(produced)
+}
+
 fn merge_verified_package_target_controlled(
     original: &Path,
     patch: &Path,
@@ -1066,127 +1200,15 @@ fn merge_verified_package_target_controlled(
             // Apply its larger disk-space preflight before any fallback I/O.
             check_space(parent, original, patch)?;
         }
-        let options = MergeOptions {
-            output_format: MergeFormat::Nsp,
-            compress_after: false,
-            use_game_title: false,
-            decompression_threads: 2,
-            compression: compression_options(),
-        };
-        let sources = [original.to_path_buf(), patch.to_path_buf()];
-        let mut logs = Vec::new();
-        let merged_outputs = if matches!(format, OutputKind::Xci | OutputKind::Xcz) {
-            // The CNMT selector already materializes only the required
-            // NCAs/tickets. Feed them straight into the native gamecard
-            // writer while its workspace is alive: do not also assemble a
-            // full-size NSP and do not decode the XCZ template a second time.
-            let xci_output = work.path().join("merged.xci");
-            control.measured_stage("XCI 콘텐츠 선택·병합");
-            merge::merge_packages_selected(
-                &sources,
-                work.path(),
-                true,
-                work.path(),
-                &disabled_tool,
-                &prod_keys,
-                &mut keys,
-                &options,
-                cancelled,
-                &mut |fraction| control.fraction(fraction),
-                &mut |line| {
-                    if logs.len() < 100 {
-                        logs.push(line);
-                    }
-                },
-                &mut |group| {
-                    xci_merge::build_merged_xci_from_selected_files(
-                        group.prepared_base,
-                        group.files,
-                        &xci_output,
-                        group.cancel,
-                    )?;
-                    Ok(xci_output.clone())
-                },
-            )
-        } else {
-            control.measured_stage("NSP 콘텐츠 선택·병합");
-            merge::merge_packages(
-                &sources,
-                work.path(),
-                true,
-                work.path(),
-                &disabled_tool,
-                &prod_keys,
-                &mut keys,
-                &options,
-                cancelled,
-                &mut |fraction| control.fraction(fraction),
-                &mut |line| {
-                    if logs.len() < 100 {
-                        logs.push(line);
-                    }
-                },
-            )
-        }
-        .with_context(|| format!("NSRP CNMT 병합 실패: {}", logs.join(" | ")))?;
-        anyhow::ensure!(
-            merged_outputs.len() == 1,
-            "병합 출력이 게임별 단일 결과물이 아닙니다"
-        );
-        let merged_nsp = &merged_outputs[0];
-        let produced = match format {
-            OutputKind::Nsp => merged_nsp.clone(),
-            OutputKind::Nsz => {
-                control.measured_stage("NSZ 압축");
-                let target = work.path().join("compressed.nsz");
-                let stats = compress::compress_nsp(
-                    merged_nsp,
-                    &target,
-                    &mut keys,
-                    &compression_options(),
-                    cancelled,
-                    &mut |fraction| control.fraction(fraction),
-                    &mut |_| {},
-                )?;
-                anyhow::ensure!(
-                    stats.ncz_count > 0,
-                    "압축된 NCA가 없어 NSZ 출력을 게시할 수 없습니다"
-                );
-                target
-            }
-            OutputKind::Xci | OutputKind::Xcz => {
-                // `merge_packages_selected` already assembled this XCI
-                // directly from the selected raw content files.
-                let xci_output = merged_outputs[0].clone();
-                if format == OutputKind::Xci {
-                    xci_output
-                } else {
-                    control.measured_stage("XCZ 압축");
-                    let target = work.path().join("compressed.xcz");
-                    let opts = compression_options();
-                    let stats = xcz::compress_xci(
-                        &xci_output,
-                        &target,
-                        &mut keys,
-                        &XczOptions {
-                            level: opts.level,
-                            threads: opts.threads,
-                            block_mode: opts.block_mode,
-                            long_mode: opts.long_mode,
-                        },
-                        cancelled,
-                        &mut |fraction| control.fraction(fraction),
-                        &mut |_| {},
-                    )?;
-                    anyhow::ensure!(
-                        stats.ncz_count > 0,
-                        "압축된 NCA가 없어 XCZ 출력을 게시할 수 없습니다"
-                    );
-                    target
-                }
-            }
-        };
-        produced
+        compose_native_sources(
+            &[original.to_path_buf(), patch.to_path_buf()],
+            format,
+            work.path(),
+            &disabled_tool,
+            &prod_keys,
+            &mut keys,
+            control,
+        )?
     };
     control.ensure_running()?;
     anyhow::ensure!(

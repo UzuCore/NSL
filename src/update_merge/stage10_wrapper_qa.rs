@@ -323,3 +323,98 @@ fn isolated_native_xci_update_cancel_during_merge() -> Result<()> {
     println!("STAGE11_REAL_XCI_CANCEL_DURING_SELECTION_PASS no_output=true inputs_unchanged=true");
     Ok(())
 }
+
+/// The same three valid local patch inputs through each native output
+/// format. Only disposable copies supplied by the QA harness are read.
+#[test]
+#[ignore = "requires private local mixed package copies and read-only prod.keys"]
+fn stage183_185_real_multi_input_native_formats() -> Result<()> {
+    let root = fs::canonicalize(std::env::var("NSL_MIXED_QA_ROOT")?)?;
+    let get_path = |key: &str| -> Result<PathBuf> {
+        let p = fs::canonicalize(std::env::var(key)?)?;
+        anyhow::ensure!(p.starts_with(&root) && p.is_file());
+        Ok(p)
+    };
+    let base = get_path("NSL_MIXED_QA_BASE")?;
+    let base_id = std::env::var("NSL_MIXED_QA_ID")?;
+    let patches = [
+        LocalPatchInput {
+            path: get_path("NSL_MIXED_QA_PATCH")?,
+            dlc_id: None,
+            version: std::env::var("NSL_MIXED_QA_VERSION")?.parse()?,
+        },
+        LocalPatchInput {
+            path: get_path("NSL_MIXED_QA_DLC")?,
+            dlc_id: Some(std::env::var("NSL_MIXED_QA_DLC_ID")?),
+            version: std::env::var("NSL_MIXED_QA_DLC_VERSION")?.parse()?,
+        },
+        LocalPatchInput {
+            path: get_path("NSL_MIXED_QA_DLC2")?,
+            dlc_id: Some(std::env::var("NSL_MIXED_QA_DLC2_ID")?),
+            version: std::env::var("NSL_MIXED_QA_DLC2_VERSION")?.parse()?,
+        },
+    ];
+    let required = patches
+        .iter()
+        .map(|p| (base_id.clone(), p.dlc_id.clone(), p.version))
+        .collect::<Vec<_>>();
+    let private = tempfile::Builder::new()
+        .prefix("stage183-185-formats-")
+        .tempdir_in(&root)?;
+    let cancel = AtomicBool::new(false);
+    let decoded = private.path().join("base.nsp");
+    compress::decompress_nsz(&base, &decoded, &cancel, &mut |_| {}, &mut |_| {})?;
+    let keys_path = scanner::prod_keys().context("prod.keys unavailable")?;
+    let mut keys = KeySet::load_with_local_title_keys(&keys_path)?;
+    let card = private.path().join("base.xci");
+    synthetic_gamecard_with_original_cnmts(&decoded, &card, &cancel)?;
+    let compressed = private.path().join("base.xcz");
+    let opts = compression_options();
+    let stats = xcz::compress_xci(
+        &card,
+        &compressed,
+        &mut keys,
+        &XczOptions {
+            level: opts.level,
+            threads: opts.threads,
+            block_mode: opts.block_mode,
+            long_mode: opts.long_mode,
+        },
+        &cancel,
+        &mut |_| {},
+        &mut |_| {},
+    )?;
+    anyhow::ensure!(stats.ncz_count > 0);
+    for original in [&decoded, &card, &compressed] {
+        let ext = original.extension().unwrap().to_str().unwrap();
+        let old_hash = digest_file(original)?;
+        let started = Instant::now();
+        let output =
+            merge_local_package_group(original, &base_id, &patches, &MergeControl::default())?
+                .context("native group unsupported")?;
+        let elapsed = started.elapsed().as_secs_f64();
+        assert_eq!(output.extension(), original.extension());
+        assert_eq!(
+            cumulative_merge_source(
+                original,
+                std::slice::from_ref(&output),
+                &required,
+                &MergeControl::default()
+            )?,
+            output
+        );
+        let output_stamp = fs::metadata(&output)?.modified()?;
+        let recovery = Instant::now();
+        assert_eq!(
+            merge_local_package_group(original, &base_id, &patches, &MergeControl::default())?,
+            Some(output.clone())
+        );
+        assert_eq!(fs::metadata(&output)?.modified()?, output_stamp);
+        assert_eq!(digest_file(original)?, old_hash);
+        println!("STAGE183_185_LOCAL_GROUP_PASS format={ext} inputs=3 bytes={} merge_s={elapsed:.3} recovery_s={:.3}",fs::metadata(&output)?.len(),recovery.elapsed().as_secs_f64());
+        fs::remove_file(output)?;
+        // Only our own disposable format fixture is removed.
+        fs::remove_file(original)?;
+    }
+    Ok(())
+}

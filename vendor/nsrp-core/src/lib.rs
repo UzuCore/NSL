@@ -2,6 +2,7 @@
 
 pub mod crypto;
 pub mod formats;
+mod integrity;
 pub mod keys;
 pub mod ops;
 pub mod process;

@@ -850,6 +850,51 @@ fn two_missing_dlcs_reuse_one_catalog_torrent_preview() {
         });
     }
     app.update_batch = Some(batch);
+    // Ambiguous reused keys across distinct local folders are not proof
+    // that either transfer has completed.
+    let second = app.update_batch.as_mut().unwrap().rows[1]
+        .job
+        .as_mut()
+        .unwrap();
+    let shared = second.directory.clone();
+    second.directory = app.base_dir.join("downloads").join("ambiguous");
+    app.handle_missing_update_completion_from_snapshot("t-group", &Ok(()), &[]);
+    assert!(app
+        .update_batch
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .all(|row| !row.job.as_ref().unwrap().transfer_finished));
+    app.update_batch.as_mut().unwrap().rows[1]
+        .job
+        .as_mut()
+        .unwrap()
+        .directory = shared.clone();
+    let duplicate = vec![
+        (
+            "t-group".into(),
+            torrent::TorrentProgress {
+                output_folder: Some(shared.clone()),
+                ..Default::default()
+            },
+        ),
+        (
+            "t-group".into(),
+            torrent::TorrentProgress {
+                output_folder: Some(shared),
+                ..Default::default()
+            },
+        ),
+    ];
+    app.handle_missing_update_completion_from_snapshot("t-group", &Ok(()), &duplicate);
+    assert!(app
+        .update_batch
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .all(|row| !row.job.as_ref().unwrap().transfer_finished));
     app.handle_missing_update_completion("t-group", &Ok(()));
     for row in &app.update_batch.as_ref().unwrap().rows {
         let job = row.job.as_ref().unwrap();
@@ -1293,126 +1338,77 @@ fn restored_grouped_dlcs_reconnect_by_folder_and_resume_after_download_error() {
 }
 
 #[test]
-fn fully_merged_dlc_chain_preserves_only_final_file_and_crash_safe_journal() {
+fn stage210_completed_dlc_chain_preserves_existing_files_and_journal() -> anyhow::Result<()> {
+    use update_batch::{UpdateBatchJob, UpdateBatchJobStatus as Status};
     let (mut app, _dir) = seeded_app();
+    app.torrent_engine = None;
     let ctx = run_app_ticks(&mut app, 2);
     wait_for_rows(&mut app, &ctx);
     let mut game = app.rows.iter().find(|row| row.has_base).unwrap().clone();
-    let base = u64::from_str_radix(&game.title_id, 16).unwrap() & !0x1fff;
-    game.missing_dlcs = (1..=4)
+    let base = u64::from_str_radix(&game.title_id, 16)? & !0x1fff;
+    game.missing_dlcs = (1..=2)
         .map(|n| (format!("{:016X}", base | (0x1000 + n)), format!("DLC {n}")))
         .collect();
     let mut batch = update_batch::new_dlc_batch(&[game], &[], "");
-    assert_eq!(batch.rows.len(), 4);
     batch.running = false;
     let original = app.base_dir.join("original.nsz");
     let unrelated = app.base_dir.join("user-owned.nsz");
-    std::fs::write(&original, b"Original game is never deleted").unwrap();
-    std::fs::write(&unrelated, b"User file is never deleted").unwrap();
-    let folder = app.base_dir.join("downloads").join("stage15-merge-final");
+    std::fs::write(&original, b"original")?;
+    std::fs::write(&unrelated, b"unrelated")?;
+    let folder = app.base_dir.join("downloads").join("stage210-completed");
     let mut published = Vec::new();
     for (index, row) in batch.rows.iter_mut().enumerate() {
         row.original_path = original.clone();
-        if index == 3 {
-            row.checked = false;
-            continue;
-        }
         let path = update_merge::expected_dlc_output(
             &original,
             &row.title_id,
             row.dlc_id.as_deref().unwrap(),
             0,
-        )
-        .unwrap();
-        std::fs::write(&path, vec![(index + 1) as u8; 128]).unwrap();
+        )?;
+        std::fs::write(&path, vec![(index + 1) as u8; 128])?;
         published.push(path.clone());
-        row.job = Some(update_batch::UpdateBatchJob {
+        let (status, verifying) = if index == 0 {
+            (Status::Merged(path), None)
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(Some(path)))?;
+            (Status::Verifying, Some(rx))
+        };
+        row.job = Some(UpdateBatchJob {
             key: format!("t{index}"),
             directory: folder.clone(),
             output: folder.join(format!("dlc{index}.nsp")),
             expected_version: 0,
             expected_file_size: 1024,
-            original_size: 100,
+            original_size: 8,
             transfer_finished: true,
             recovering_since: None,
-            status: update_batch::UpdateBatchJobStatus::Merged(path),
-            verifying: None,
+            status,
+            verifying,
             merge_control: None,
         });
     }
-
-    // Even one unresolved selected DLC prevents cleanup of the preceding
-    // successful outputs, which may still be required as restart inputs.
-    batch.rows[2].job.as_mut().unwrap().status =
-        update_batch::UpdateBatchJobStatus::Failed("retry later".into());
-    assert_eq!(
-        app::update_batch::consolidate_finished_dlc_outputs(&app.base_dir, &mut batch).unwrap(),
-        0
-    );
-    assert!(published.iter().all(|path| path.is_file()));
-    batch.rows[2].job.as_mut().unwrap().status =
-        update_batch::UpdateBatchJobStatus::Merged(published[2].clone());
-
-    // A forged path from a persisted journal must never authorize removal of
-    // a user-owned file with an unrelated name.
-    batch.rows[0].job.as_mut().unwrap().status =
-        update_batch::UpdateBatchJobStatus::Merged(unrelated.clone());
-    assert!(
-        app::update_batch::consolidate_finished_dlc_outputs(&app.base_dir, &mut batch).is_err()
-    );
-    assert!(unrelated.is_file() && published.iter().all(|path| path.is_file()));
-    batch.rows[0].job.as_mut().unwrap().status =
-        update_batch::UpdateBatchJobStatus::Merged(published[0].clone());
-
-    // A durable journal is mandatory before destructive cleanup. Simulate a
-    // journal write failure; statuses and all data must roll back unchanged.
-    let journal = app.base_dir.join("batch-updates.json");
-    std::fs::create_dir(&journal).unwrap();
-    assert!(
-        app::update_batch::consolidate_finished_dlc_outputs(&app.base_dir, &mut batch).is_err()
-    );
-    assert!(published.iter().all(|path| path.is_file()));
-    assert_eq!(
-        batch.rows[0].job.as_ref().unwrap().status,
-        update_batch::UpdateBatchJobStatus::Merged(published[0].clone())
-    );
-    std::fs::remove_dir(&journal).unwrap();
-
-    let protected = std::collections::HashSet::from([published[0].clone()]);
-    assert_eq!(
-        app::update_batch::consolidate_finished_dlc_outputs_protected(
-            &app.base_dir,
-            &mut batch,
-            &protected
-        )
-        .unwrap(),
-        0
-    );
-    assert!(published.iter().all(|p| p.is_file()));
-    assert_eq!(
-        app::update_batch::consolidate_finished_dlc_outputs(&app.base_dir, &mut batch).unwrap(),
-        2,
-        "only NSL-owned intermediate results may be removed"
-    );
-    assert!(!published[0].exists() && !published[1].exists());
-    assert!(published[2].is_file() && original.is_file() && unrelated.is_file());
-    let restored = update_manifest::load(&app.base_dir).unwrap().unwrap();
-    for row in restored.rows {
+    app.dlc_batch = Some(batch);
+    app.poll_missing_update_audit(&ctx);
+    assert_eq!(std::fs::read(&original)?, b"original");
+    assert_eq!(std::fs::read(&unrelated)?, b"unrelated");
+    let (_, restored) = update_manifest::load_all(&app.base_dir)?;
+    let restored = restored.unwrap();
+    for (index, row) in restored.rows.iter().enumerate() {
         assert_eq!(
-            row.job.unwrap().status,
-            update_batch::UpdateBatchJobStatus::Merged(published[2].clone())
+            std::fs::read(&published[index])?,
+            vec![(index + 1) as u8; 128]
+        );
+        assert_eq!(
+            row.job.as_ref().unwrap().status,
+            Status::Merged(published[index].clone())
         );
     }
     assert_eq!(
-        app::update_batch::consolidate_finished_dlc_outputs(&app.base_dir, &mut batch).unwrap(),
-        0,
-        "cleanup must be idempotent"
+        update_manifest::restored_publication_paths(None, Some(&restored)),
+        published.into_iter().collect()
     );
-    assert_eq!(
-        app::update_batch::cumulative_dlc_input(&batch, 3),
-        Some(Some(published[2].clone())),
-        "new DLC additions must continue from the retained final result"
-    );
+    Ok(())
 }
 
 /// Opt-in end-to-end handoff with independently verified real game content.

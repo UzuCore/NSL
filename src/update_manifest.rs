@@ -299,7 +299,6 @@ pub(crate) fn restored_publication_paths(
         .into_iter()
         .chain(second)
         .flat_map(|batch| &batch.rows);
-    let mut expected = std::collections::HashSet::new();
     let mut published = std::collections::HashSet::new();
     for row in rows {
         let Some(job) = &row.job else {
@@ -322,12 +321,13 @@ pub(crate) fn restored_publication_paths(
                 job.expected_version,
             )
         };
-        if let Ok(exact) = exact {
-            expected.insert(exact);
+        // A shared group result must have at least one completed anchor row
+        // that actually references its own deterministic publication path.
+        // A different row's merely expected path is not a publication proof.
+        if exact.as_ref().is_ok_and(|exact| exact == path) {
+            published.insert(path.clone());
         }
-        published.insert(path.clone());
     }
-    published.retain(|path| expected.contains(path));
     published
 }
 

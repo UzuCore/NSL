@@ -635,24 +635,19 @@ fn stage26_real_two_dlc_batch_cancel_restart_and_cleanup() -> Result<()> {
         UpdateBatchJobStatus::Merged(final_output.clone());
     crate::update_manifest::save(&app_root, &restored)?;
 
-    // Real production finalization: save a crash-safe redirect BEFORE
-    // retiring the first NSL output. Never delete downloaded NSPs or source.
-    let retired =
-        crate::app::update_batch::consolidate_finished_dlc_outputs(&app_root, &mut restored)?;
-    anyhow::ensure!(retired == 1, "one prior NSL result should be retired");
-    anyhow::ensure!(!first_output.exists());
+    // Stage 210: preserve previous publications and durable lineage unless
+    // ownership and all outstanding references can be independently proven.
+    anyhow::ensure!(first_output.is_file());
+    anyhow::ensure!(sha256_file(&first_output)? == published_before_cancel);
     anyhow::ensure!(final_output.is_file() && sha256_file(&final_output)? == final_sha);
-    let durable = crate::update_manifest::load(&app_root)?
-        .context("final two-DLC journal missing after cleanup")?;
-    anyhow::ensure!(durable.rows.iter().all(|row| {
-        row.job
+    let durable =
+        crate::update_manifest::load(&app_root)?.context("final two-DLC journal missing")?;
+    for (row, path) in durable.rows.iter().zip([&first_output, &final_output]) {
+        anyhow::ensure!(row
+            .job
             .as_ref()
-            .is_some_and(|job| job.status == UpdateBatchJobStatus::Merged(final_output.clone()))
-    }));
-    anyhow::ensure!(
-        crate::app::update_batch::consolidate_finished_dlc_outputs(&app_root, &mut restored)? == 0,
-        "repeated finalization must be idempotent"
-    );
+            .is_some_and(|job| job.status == UpdateBatchJobStatus::Merged(path.clone())));
+    }
     anyhow::ensure!(sha256_file(&source)? == source_sha);
     anyhow::ensure!(sha256_file(&game)? == source_sha);
     for (index, (_, _, source_dlc)) in candidates.iter().enumerate() {
@@ -663,7 +658,7 @@ fn stage26_real_two_dlc_batch_cancel_restart_and_cleanup() -> Result<()> {
         );
     }
     println!(
-        "STAGE26_REAL_TWO_DLC_BATCH_RESTART_PASS dlcs=2 base={} initial_cnmts={} final_cnmts={} final_bytes={} cancelled_before_second=true journal_restored=true retired_intermediate=1 compressed_nsz=true original_sha_unchanged=true elapsed_s={:.2}",
+        "STAGE26_REAL_TWO_DLC_BATCH_RESTART_PASS dlcs=2 base={} initial_cnmts={} final_cnmts={} final_bytes={} cancelled_before_second=true journal_restored=true retained_intermediate=1 compressed_nsz=true original_sha_unchanged=true elapsed_s={:.2}",
         base,
         prior_cnmts.len(),
         final_cnmts.len(),

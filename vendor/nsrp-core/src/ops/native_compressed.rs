@@ -12,6 +12,7 @@
 
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::VecDeque,
     io::{self, Read, Seek, SeekFrom},
     sync::Arc,
     time::{Duration, Instant},
@@ -20,6 +21,8 @@ use std::{
 const NODE_SIZE: usize = 0x4000;
 const RECORD_SIZE: usize = 0x18;
 const MAX_BLOCK: usize = 0x10000;
+// NSRP f990b29: at most four validated decoded blocks (256 KiB per reader).
+const DECODE_CACHE_BLOCKS: usize = 4;
 const MAX_IMAGE: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_INDEX_ENTRIES: usize = 1_000_000;
 const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -45,7 +48,8 @@ pub(crate) struct CompressedBktrReader<R> {
     logical_size: u64,
     entries: Arc<[Entry]>,
     position: u64,
-    cached: Option<(usize, Vec<u8>)>,
+    cached: VecDeque<(usize, Vec<u8>)>,
+    cache_limit: usize,
     compressed_scratch: Vec<u8>,
     profile: Option<CompressedReaderProfile>,
 }
@@ -69,6 +73,7 @@ struct CompressedReaderProfile {
     plain_io: Duration,
     lz4: Duration,
     blocks: u64,
+    cache_hits: u64,
     bytes: u64,
 }
 
@@ -76,13 +81,14 @@ impl<R> Drop for CompressedBktrReader<R> {
     fn drop(&mut self) {
         if let Some(p) = &self.profile {
             eprintln!(
-                "STAGE14_BKTR_COMPRESSED_PROFILE open_ms={} encoded_io_ms={} plain_io_ms={} lz4_ms={} blocks={} bytes={}",
+                "STAGE14_BKTR_COMPRESSED_PROFILE open_ms={} encoded_io_ms={} plain_io_ms={} lz4_ms={} blocks={} bytes={} cache_hits={}",
                 p.index_open.as_millis(),
                 p.encoded_io.as_millis(),
                 p.plain_io.as_millis(),
                 p.lz4.as_millis(),
                 p.blocks,
-                p.bytes
+                p.bytes,
+                p.cache_hits
             );
         }
     }
@@ -205,7 +211,8 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
             logical_size: index.logical_size,
             entries: Arc::clone(&index.entries),
             position: 0,
-            cached: None,
+            cached: VecDeque::new(),
+            cache_limit: DECODE_CACHE_BLOCKS,
             compressed_scratch: Vec::new(),
             profile: std::env::var_os("NSRP_STAGE14_PROFILE").map(|_| CompressedReaderProfile {
                 index_open,
@@ -533,11 +540,15 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
             }
             Compression::Zeros => bytes[..take].fill(0),
             Compression::Lz4 => {
-                if self
-                    .cached
-                    .as_ref()
-                    .is_none_or(|(cached, _)| *cached != index)
-                {
+                if let Some(hit) = self.cached.iter().position(|(cached, _)| *cached == index) {
+                    if hit != 0 {
+                        let block = self.cached.remove(hit).expect("located cached block");
+                        self.cached.push_front(block);
+                    }
+                    if let Some(p) = &mut self.profile {
+                        p.cache_hits += 1;
+                    }
+                } else {
                     let started = self.profile.as_ref().map(|_| Instant::now());
                     let block = &mut self.compressed_scratch;
                     block.resize(entry.physical_size as usize, 0);
@@ -548,9 +559,15 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
                         p.encoded_io += at.elapsed();
                     }
                     let started = self.profile.as_ref().map(|_| Instant::now());
-                    let mut decoded = self.cached.take().map_or_else(Vec::new, |(_, data)| data);
+                    let mut decoded = if self.cached.len() >= self.cache_limit {
+                        self.cached
+                            .pop_back()
+                            .map_or_else(Vec::new, |(_, data)| data)
+                    } else {
+                        Vec::new()
+                    };
                     expand_lz4_into(block, (end - entry.virtual_offset) as usize, &mut decoded)?;
-                    self.cached = Some((index, decoded));
+                    self.cached.push_front((index, decoded));
                     if let (Some(at), Some(p)) = (started, self.profile.as_mut()) {
                         p.lz4 += at.elapsed();
                         p.blocks += 1;
@@ -558,7 +575,7 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
                 }
                 let decoded = &self
                     .cached
-                    .as_ref()
+                    .front()
                     .ok_or_else(|| io::Error::other("decompression cache absent"))?
                     .1;
                 let from = relative as usize;
@@ -595,6 +612,55 @@ impl<R> Seek for CompressedBktrReader<R> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn stage454_bounded_decode_cache_avoids_repeated_decompression() -> Result<()> {
+        let data: Vec<u8> = (0..6u8)
+            .flat_map(|value| [0x40, value, value, value, value])
+            .collect();
+        let index = CompressedBktrIndex {
+            data_offset: 0,
+            logical_size: 24,
+            physical_virtual_size: data.len() as u64,
+            entries: (0..6u64)
+                .map(|i| Entry {
+                    virtual_offset: i * 4,
+                    physical_offset: i * 5,
+                    compression: Compression::Lz4,
+                    physical_size: 5,
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let mut counts = Vec::new();
+        for limit in [1, DECODE_CACHE_BLOCKS] {
+            let mut reader =
+                CompressedBktrReader::from_index(Cursor::new(data.clone()), &index, Duration::ZERO);
+            reader.cache_limit = limit;
+            reader.profile = Some(CompressedReaderProfile::default());
+            for i in (0..100).map(|i| i % 4) {
+                reader.seek(SeekFrom::Start(i * 4))?;
+                let mut bytes = [0; 4];
+                reader.read_exact(&mut bytes)?;
+                assert_eq!(bytes, [i as u8; 4]);
+                assert!(reader.cached.len() <= limit);
+            }
+            counts.push(reader.profile.as_ref().unwrap().blocks);
+            for i in [4, 5, 0] {
+                reader.seek(SeekFrom::Start(i * 4))?;
+                let mut bytes = [0; 4];
+                reader.read_exact(&mut bytes)?;
+                assert_eq!(bytes, [i as u8; 4]);
+                assert!(reader.cached.len() <= limit);
+            }
+        }
+        assert_eq!(counts, [100, 4]);
+        println!(
+            "NSL_STAGE203_DECODE_CACHE single={} bounded_four={}",
+            counts[0], counts[1]
+        );
+        Ok(())
+    }
 
     #[test]
     fn stage36_authenticated_bktr_metadata_cannot_bypass_unverified_reader() -> Result<()> {

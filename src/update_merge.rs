@@ -889,12 +889,25 @@ pub(crate) fn cumulative_merge_source(
     if predecessors.is_empty() && required.is_empty() {
         return Ok(original.to_path_buf());
     }
+    let keys = scanner::prod_keys().context("Missing package verification keys")?;
+    cumulative_merge_source_with_keys(original, predecessors, required, control, &keys)
+}
+
+fn cumulative_merge_source_with_keys(
+    original: &Path,
+    predecessors: &[PathBuf],
+    required: &[PriorContentRequirement],
+    control: &MergeControl,
+    keys: &Path,
+) -> Result<PathBuf> {
+    if predecessors.is_empty() && required.is_empty() {
+        return Ok(original.to_path_buf());
+    }
     let parent = original
         .parent()
         .context("Missing original parent")?
         .canonicalize()?;
     let original_path = original.canonicalize()?;
-    let keys = scanner::prod_keys().context("Missing package verification keys")?;
     let work = tempfile::tempdir()?;
     let tool = work.path().join("_external_tool_disabled.exe");
     let original_stamp = input_stamp(original)?;
@@ -902,7 +915,7 @@ pub(crate) fn cumulative_merge_source(
         original,
         &work.path().join("base"),
         &tool,
-        &keys,
+        keys,
         &control.cancelled,
     )?;
     validate_package_inventory(original, &base_entries, &base, control)?;
@@ -927,7 +940,7 @@ pub(crate) fn cumulative_merge_source(
             path,
             &work.path().join(format!("prior-{index}")),
             &tool,
-            &keys,
+            keys,
             &control.cancelled,
         )?;
         // An older candidate need not contain a newer selected original.

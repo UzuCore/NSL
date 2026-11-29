@@ -9,6 +9,17 @@ use std::path::Path;
 // start one worker per completed torrent: process just one merge at a time.
 const MAX_PARALLEL_UPDATE_MERGES: usize = 1;
 
+/// Keep each merge bounded and avoid leaving a lone final DLC when all
+/// nine inputs are already ready. A larger queue is consumed incrementally.
+pub(crate) fn local_group_chunk_len(ready: usize) -> usize {
+    let limit = update_merge::MAX_LOCAL_GROUP;
+    match ready {
+        0..=1 => 0,
+        n if n == limit + 1 => limit - 1,
+        n => n.min(limit),
+    }
+}
+
 /// A torrent may contain *multiple games' patches* as well as dozens of DLCs.
 /// Register a single selected-files transfer per infohash for BOTH kinds:
 /// librqbit keys by infohash, not the magnet tracker URL, and cannot safely
@@ -99,7 +110,7 @@ pub(crate) fn checked_group_selection(
 /// Persisted torrent runtime keys can be reused after restart. Rebind a
 /// restored job using its dedicated output directory, never a stale `tNN`.
 struct BatchProgressIndex<'a> {
-    keys: HashMap<&'a str, &'a (String, torrent::TorrentProgress)>,
+    keys: HashMap<&'a str, Option<&'a (String, torrent::TorrentProgress)>>,
     folders: HashMap<&'a Path, Option<&'a (String, torrent::TorrentProgress)>>,
 }
 impl<'a> BatchProgressIndex<'a> {
@@ -107,7 +118,9 @@ impl<'a> BatchProgressIndex<'a> {
         let mut keys = HashMap::with_capacity(progress.len());
         let mut folders = HashMap::with_capacity(progress.len());
         for item in progress {
-            keys.insert(item.0.as_str(), item);
+            keys.entry(item.0.as_str())
+                .and_modify(|old| *old = None)
+                .or_insert(Some(item));
             if let Some(folder) = item.1.output_folder.as_deref() {
                 // Two handles claiming a folder are ambiguous; never pick
                 // one just because it happened to be first in the list.
@@ -124,12 +137,21 @@ impl<'a> BatchProgressIndex<'a> {
         job: &update_batch::UpdateBatchJob,
     ) -> Option<(&'a String, &'a torrent::TorrentProgress)> {
         let by_folder = self.folders.get(job.directory.as_path()).copied().flatten();
+        if self.keys.get(job.key.as_str()).is_some_and(Option::is_none)
+            || self
+                .folders
+                .get(job.directory.as_path())
+                .is_some_and(Option::is_none)
+        {
+            return None;
+        }
         let item = if job.recovering_since.is_some() {
             by_folder
         } else {
             self.keys
                 .get(job.key.as_str())
                 .copied()
+                .flatten()
                 .filter(|item| {
                     item.1
                         .output_folder
@@ -138,6 +160,9 @@ impl<'a> BatchProgressIndex<'a> {
                 })
                 .or(by_folder)
         }?;
+        if self.keys.get(item.0.as_str()).is_some_and(Option::is_none) {
+            return None;
+        }
         Some((&item.0, &item.1))
     }
 }
@@ -209,184 +234,6 @@ pub(crate) fn cumulative_dlc_inputs(
         prior_by_game.insert(game, next);
     }
     inputs
-}
-
-/// Only after the last selected DLC for one game has been merged may its
-/// previous NSL-generated results be retired. First atomically redirect the
-/// crash-recovery journal to the final output, then remove obsolete outputs.
-/// Downloaded packages and the original game are never cleanup candidates.
-///
-/// Paths must exactly match native output_for_dlc() for a job in this batch.
-/// This is deliberately stricter than merely checking the "[NSL DLC]" prefix.
-#[cfg(test)]
-pub(crate) fn consolidate_finished_dlc_outputs(
-    base_dir: &Path,
-    batch: &mut update_batch::UpdateBatch,
-) -> anyhow::Result<u64> {
-    consolidate_finished_dlc_outputs_protected(base_dir, batch, &HashSet::new())
-}
-
-#[cfg(test)]
-pub(crate) fn consolidate_finished_dlc_outputs_protected(
-    base_dir: &Path,
-    batch: &mut update_batch::UpdateBatch,
-    protected: &HashSet<PathBuf>,
-) -> anyhow::Result<u64> {
-    consolidate_finished_dlc_outputs_inner(base_dir, batch, protected, None)
-}
-
-fn consolidate_finished_dlc_outputs_inner(
-    base_dir: &Path,
-    batch: &mut update_batch::UpdateBatch,
-    protected: &HashSet<PathBuf>,
-    publication: Option<&Path>,
-) -> anyhow::Result<u64> {
-    if batch.kind != update_batch::BatchKind::Dlc || batch.running {
-        return Ok(0);
-    }
-    // Group once. A library can have thousands of DLC rows, so scanning all
-    // rows again for each game would stall the egui frame (quadratic work).
-    let mut groups: HashMap<(String, PathBuf), Vec<usize>> = HashMap::new();
-    for (index, row) in batch.rows.iter().enumerate() {
-        groups
-            .entry((row.title_id.clone(), row.original_path.clone()))
-            .or_default()
-            .push(index);
-    }
-    let mut plans: Vec<(Vec<usize>, PathBuf, Vec<PathBuf>)> = Vec::new();
-    for (identity, members) in groups {
-        let related = members
-            .iter()
-            .map(|index| (*index, &batch.rows[*index]))
-            .collect::<Vec<_>>();
-        if related.iter().any(|(_, row)| {
-            (row.checked && row.found.is_some() && row.job.is_none())
-                || row.job.as_ref().is_some_and(|job| {
-                    !matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_))
-                })
-        }) {
-            continue;
-        }
-        let completed = related
-            .iter()
-            .filter_map(|(index, row)| row.job.as_ref().map(|job| (*index, *row, job)))
-            .collect::<Vec<_>>();
-        if completed.len() < 2 {
-            continue;
-        }
-        let expected = completed
-            .iter()
-            .map(|(_, row, job)| {
-                update_merge::expected_dlc_output(
-                    &row.original_path,
-                    &row.title_id,
-                    row.dlc_id.as_deref().context("DLC ID가 없는 병합 작업")?,
-                    job.expected_version,
-                )
-            })
-            .collect::<anyhow::Result<std::collections::HashSet<_>>>()?;
-        let published = completed
-            .iter()
-            .map(|(_, _, job)| match &job.status {
-                update_batch::UpdateBatchJobStatus::Merged(path) => Ok(path.clone()),
-                _ => anyhow::bail!("완료되지 않은 DLC 병합"),
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        anyhow::ensure!(
-            published.iter().all(|path| expected.contains(path)),
-            "병합 결과가 NSL이 생성한 DLC 경로와 일치하지 않아 정리하지 않았습니다"
-        );
-        let final_path = published.last().context("DLC 최종 결과 없음")?.clone();
-        if publication.is_some_and(|actual| actual != final_path) {
-            continue;
-        }
-        let latest = completed.last().context("DLC 마지막 작업 없음")?;
-        let latest_expected = update_merge::expected_dlc_output(
-            &latest.1.original_path,
-            &latest.1.title_id,
-            latest.1.dlc_id.as_deref().context("최종 DLC ID 누락")?,
-            latest.2.expected_version,
-        )?;
-        anyhow::ensure!(
-            final_path == latest_expected,
-            "최신 DLC 병합 결과가 최종 경로와 일치하지 않습니다"
-        );
-        let retired = published
-            .iter()
-            .filter(|path| **path != final_path)
-            .cloned()
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        if retired.is_empty() || retired.iter().any(|path| protected.contains(path)) {
-            continue;
-        }
-        let original_parent = identity
-            .1
-            .parent()
-            .context("원본 게임 상위 폴더 누락")?
-            .canonicalize()?;
-        for path in std::iter::once(&final_path).chain(retired.iter()) {
-            anyhow::ensure!(
-                path != &identity.1
-                    && path.parent().is_some_and(|parent| {
-                        parent.canonicalize().ok().as_deref() == Some(original_parent.as_path())
-                    }),
-                "원본 게임 폴더 밖의 파일은 정리할 수 없습니다"
-            );
-            match std::fs::symlink_metadata(path) {
-                Ok(metadata) => {
-                    anyhow::ensure!(
-                        metadata.file_type().is_file() && metadata.len() > 0,
-                        "DLC 중간 결과가 일반 파일이 아니거나 비어 있습니다"
-                    );
-                }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound && path != &final_path => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        plans.push((
-            completed.iter().map(|(index, _, _)| *index).collect(),
-            final_path,
-            retired,
-        ));
-    }
-    if plans.is_empty() {
-        return Ok(0);
-    }
-    let mut rollback = Vec::new();
-    for (indices, final_path, _) in &plans {
-        for &index in indices {
-            let job = batch.rows[index].job.as_mut().context("DLC 작업 누락")?;
-            rollback.push((index, job.status.clone()));
-            job.status = update_batch::UpdateBatchJobStatus::Merged(final_path.clone());
-        }
-    }
-    if let Err(error) = update_manifest::save(base_dir, batch) {
-        for (index, old) in rollback {
-            batch.rows[index].job.as_mut().unwrap().status = old;
-        }
-        return Err(error);
-    }
-    let mut freed = 0u64;
-    for (_, _, retired) in plans {
-        for path in retired {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    // We deliberately do not guess the original size here;
-                    // success is the number of files removed, not bytes.
-                    freed += 1;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => anyhow::bail!(
-                    "완료된 DLC의 이전 병합 파일을 정리하지 못했습니다 (원본 보존): {}: {error}",
-                    path.display()
-                ),
-            }
-        }
-    }
-    Ok(freed)
 }
 
 fn same_base_family(a: &update_batch::UpdateBatchRow, b: &update_batch::UpdateBatchRow) -> bool {
@@ -492,7 +339,7 @@ pub(crate) fn local_merge_predecessors(
         return Ok(None);
     }
     let mut expected = HashSet::with_capacity(completed.len());
-    for (candidate, job, _) in &completed {
+    for (candidate, job, published) in &completed {
         let path = if let Some(id) = &candidate.dlc_id {
             update_merge::expected_dlc_output(
                 &candidate.original_path,
@@ -507,7 +354,9 @@ pub(crate) fn local_merge_predecessors(
                 job.expected_version,
             )?
         };
-        expected.insert(path);
+        if &path == *published {
+            expected.insert(path);
+        }
     }
     let mut paths = std::collections::BTreeSet::new();
     for path in completed
@@ -761,7 +610,9 @@ impl NslApp {
                     let identity = (row.title_id.to_ascii_uppercase(), row.original_path.clone());
                     if !self.local_merge_group_excluded.contains(&identity) {
                         let group = groups.entry(identity).or_default();
-                        if group.len() < update_merge::MAX_LOCAL_GROUP {
+                        // Two lookahead rows distinguish exactly nine from
+                        // a longer queue while keeping per-family memory bounded.
+                        if group.len() < update_merge::MAX_LOCAL_GROUP + 2 {
                             group.push((batch.kind, index, row));
                         }
                     }
@@ -776,10 +627,8 @@ impl NslApp {
         }) else {
             return;
         };
-        let members = members
-            .into_iter()
-            .take(update_merge::MAX_LOCAL_GROUP)
-            .collect::<Vec<_>>();
+        let chunk_len = local_group_chunk_len(members.len());
+        let members = members.into_iter().take(chunk_len).collect::<Vec<_>>();
         if members
             .iter()
             .filter(|(kind, _, _)| *kind == BatchKind::Dlc)
@@ -948,6 +797,36 @@ impl NslApp {
         result: &Result<(), String>,
         snapshot: &[(String, torrent::TorrentProgress)],
     ) {
+        let mut matching = snapshot.iter().filter(|(id, _)| id == key);
+        let first = matching.next();
+        if matching.next().is_some() {
+            return; // A reused/ambiguous runtime key is not a completion identity.
+        }
+        let folder = first.and_then(|(_, progress)| progress.output_folder.as_deref());
+        if let Some(folder) = folder {
+            if snapshot
+                .iter()
+                .filter(|(_, p)| p.output_folder.as_deref() == Some(folder))
+                .count()
+                != 1
+            {
+                return;
+            }
+        } else {
+            let mut directories = self
+                .update_batch
+                .iter()
+                .chain(self.dlc_batch.iter())
+                .flat_map(|batch| &batch.rows)
+                .filter_map(|row| row.job.as_ref())
+                .filter(|job| job.key == key && !job.transfer_finished)
+                .map(|job| &job.directory);
+            if let Some(first) = directories.next() {
+                if directories.any(|path| path != first) {
+                    return;
+                }
+            }
+        }
         let updates_changed = self.handle_missing_update_completion_active(key, result, snapshot);
         let dlcs_changed = self.with_dlc_batch(|app| {
             app.handle_missing_update_completion_active(key, result, snapshot)
@@ -1196,7 +1075,6 @@ impl NslApp {
         let Some(batch) = self.update_batch.as_mut() else {
             return;
         };
-        let mut latest_publication = None;
         let mut changed = false;
         let mut verify_rows = Vec::new();
         if batch.running {
@@ -1304,7 +1182,6 @@ impl NslApp {
                         changed = true;
                         if let Some(output) = output {
                             self.batch_index_paths.insert(output.clone());
-                            latest_publication = Some(output.clone());
                             job.status = update_batch::UpdateBatchJobStatus::Merged(output);
                             self.status = format!(
                                 "{} 병합 완료: {}",
@@ -1406,51 +1283,8 @@ impl NslApp {
         if changed {
             self.persist_batch_jobs();
         }
-        // Row-order cleanup is only valid if this actual completed
-        // publication is the last expected output of its group. Never
-        // retire anything while a worker may be reading a predecessor.
-        if let Some(publication) =
-            latest_publication.filter(|_| available == MAX_PARALLEL_UPDATE_MERGES)
-        {
-            let mut protected: HashSet<PathBuf> = self
-                .dlc_batch
-                .iter()
-                .flat_map(|other| &other.rows)
-                .flat_map(|row| {
-                    std::iter::once(row.original_path.clone()).chain(row.job.as_ref().and_then(
-                        |job| match &job.status {
-                            update_batch::UpdateBatchJobStatus::Merged(path) => Some(path.clone()),
-                            _ => None,
-                        },
-                    ))
-                })
-                .collect();
-            if let Some(batch) = self.update_batch.as_mut() {
-                protected.extend(batch.rows.iter().map(|row| row.original_path.clone()));
-                match consolidate_finished_dlc_outputs_inner(
-                    &self.base_dir,
-                    batch,
-                    &protected,
-                    Some(&publication),
-                ) {
-                    Ok(cleaned) if cleaned > 0 => {
-                        // The database may already contain retired paths.
-                        // Reconcile scope instead of assuming they are absent.
-                        self.batch_rescan_pending = true;
-                        self.status = format!(
-                            "DLC 누적 병합 완료 · 최종 파일만 유지 · 중간 파일 {cleaned}개 정리"
-                        );
-                        let _ = self.log_sender.send(format!("✅ {}", self.status));
-                    }
-                    Err(error) => {
-                        let _ = self.log_sender.send(format!(
-                            "⚠ DLC 최종 결과는 유지되지만 중간 파일 자동 정리를 완료하지 못했습니다: {error}"
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
+        // Preserve published siblings and their journal references. A filename
+        // or row order does not prove that NSL owns a file or may delete it.
     }
 
     /// Called only for a matching job key, after the torrent engine's actual

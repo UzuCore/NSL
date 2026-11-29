@@ -223,10 +223,22 @@ pub fn save_config(path: &Path, config: &Config) -> Result<()> {
 /// Flush a same-directory temporary file, then atomically replace the target.
 /// `NamedTempFile::persist` replaces an existing target on Windows as well.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_with(path, |file| {
+        file.write_all(bytes)?;
+        Ok(())
+    })
+}
+
+/// Stream large serialized snapshots into the same atomic publication path.
+/// Any serialization or flush error leaves the old snapshot untouched.
+pub(crate) fn atomic_write_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
+    write(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|error| error.error)?;
     Ok(())

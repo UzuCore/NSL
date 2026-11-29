@@ -2,6 +2,9 @@
 //! local patches. No network discovery or transfer admission.
 use super::*;
 
+#[cfg(test)]
+mod stage225_tests;
+
 pub(crate) const MAX_LOCAL_GROUP: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -17,6 +20,17 @@ pub(crate) fn merge_local_package_group(
     inputs: &[LocalPatchInput],
     control: &MergeControl,
 ) -> Result<Option<PathBuf>> {
+    let keys_path = scanner::prod_keys().context("Local group metadata keys unavailable")?;
+    merge_local_package_group_with_keys(original, base_id, inputs, control, &keys_path)
+}
+
+fn merge_local_package_group_with_keys(
+    original: &Path,
+    base_id: &str,
+    inputs: &[LocalPatchInput],
+    control: &MergeControl,
+    keys_path: &Path,
+) -> Result<Option<PathBuf>> {
     control.ensure_running()?;
     if !(2..=MAX_LOCAL_GROUP).contains(&inputs.len()) {
         return Ok(None);
@@ -24,7 +38,7 @@ pub(crate) fn merge_local_package_group(
     let Some(last) = inputs
         .iter()
         .filter(|p| p.dlc_id.is_some())
-        .max_by_key(|p| (p.dlc_id.as_deref().unwrap(), p.version))
+        .max_by_key(|p| (p.dlc_id.as_deref().unwrap().to_ascii_uppercase(), p.version))
     else {
         return Ok(None);
     };
@@ -69,7 +83,6 @@ pub(crate) fn merge_local_package_group(
         }));
         stamps.push(stamp);
     }
-    let keys_path = scanner::prod_keys().context("Local group metadata keys unavailable")?;
     control.stage("로컬 통합 병합 CNMT 검사");
     // Read and validate all inputs before creating any large scratch output.
     let meta = tempfile::Builder::new()
@@ -80,7 +93,7 @@ pub(crate) fn merge_local_package_group(
         original,
         &meta.path().join("base"),
         &disabled,
-        &keys_path,
+        keys_path,
         &control.cancelled,
     )?;
     if prior.iter().any(|entry| {
@@ -100,7 +113,7 @@ pub(crate) fn merge_local_package_group(
             &input.path,
             &meta.path().join(format!("patch-{i}")),
             &disabled,
-            &keys_path,
+            keys_path,
             &control.cancelled,
         )?;
         validate_input_cnmts(
@@ -139,7 +152,7 @@ pub(crate) fn merge_local_package_group(
             path,
             verify_dir,
             &disabled,
-            &keys_path,
+            keys_path,
             &control.cancelled,
         )?;
         for (input, metadata) in inputs.iter().zip(&incoming) {
@@ -204,7 +217,7 @@ pub(crate) fn merge_local_package_group(
         .prefix(".nsl-merge-")
         .tempdir_in(parent)?;
     let _lock = hold_merge_workspace_lock(work.path(), &destination)?;
-    let mut keys = KeySet::load_with_local_title_keys(&keys_path)?;
+    let mut keys = KeySet::load_with_local_title_keys(keys_path)?;
     let produced = if output_kind == OutputKind::Nsz {
         let Some(produced) = fast_nsz::compose_local_group(
             original,
@@ -228,7 +241,7 @@ pub(crate) fn merge_local_package_group(
             output_kind,
             work.path(),
             &disabled,
-            &keys_path,
+            keys_path,
             &mut keys,
             control,
         )?

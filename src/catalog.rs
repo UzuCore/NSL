@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -107,8 +107,13 @@ fn safe_http_etag(value: &str) -> bool {
 /// Bind the validator to the exact snapshot, including its source URL. Older
 /// caches remain readable, but cannot send an ETag until refreshed once.
 fn snapshot_digest(source_url: &str, items: &[CatalogItem], etag: Option<&str>) -> Result<String> {
-    let payload = serde_json::to_vec(&(source_url, items, etag))?;
-    Ok(format!("{:x}", Sha256::digest(payload)))
+    let mut digest = Sha256::new();
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut digest);
+        serde_json::to_writer(&mut writer, &(source_url, items, etag))?;
+        writer.flush()?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn cached_not_modified(
@@ -231,7 +236,12 @@ pub fn save(base_dir: &Path, state: &CatalogState) -> Result<()> {
         etag: state.etag.as_deref(),
         snapshot_sha256: snapshot_digest(&state.source_url, &state.items, state.etag.as_deref())?,
     };
-    crate::database::atomic_write(&path, &serde_json::to_vec(&payload)?)?;
+    crate::database::atomic_write_with(&path, |file| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut writer, &payload)?;
+        writer.flush()?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -461,6 +471,49 @@ mod tests {
         assert_eq!(loaded.source_url, DEFAULT_CATALOG_URL);
         assert_eq!(loaded.etag.as_deref(), Some("\"sample-etag\""));
         assert!(!loaded.not_modified);
+    }
+
+    #[test]
+    fn stage217_streamed_snapshot_matches_legacy_bytes_and_failed_write_preserves_cache(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = CatalogState {
+            source_url: "https://example.invalid/catalog".into(),
+            etag: Some("\"same\"".into()),
+            items: (0..4096)
+                .map(|i| CatalogItem {
+                    title: format!("Synthetic \"{i}\" / unicode \u{2603}"),
+                    magnet: format!("test-{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let serialized =
+            serde_json::to_vec(&(&state.source_url, &state.items, state.etag.as_deref()))?;
+        let expected = format!("{:x}", Sha256::digest(&serialized));
+        assert_eq!(
+            snapshot_digest(&state.source_url, &state.items, state.etag.as_deref())?,
+            expected
+        );
+        save(dir.path(), &state)?;
+        let path = catalog_path(dir.path());
+        let before = fs::read(&path)?;
+        let expected_file = serde_json::to_vec(&CatalogBorrowed {
+            source_url: &state.source_url,
+            items: &state.items,
+            etag: state.etag.as_deref(),
+            snapshot_sha256: expected,
+        })?;
+        assert_eq!(before, expected_file);
+        assert!(crate::database::atomic_write_with(&path, |file| {
+            file.write_all(b"partial snapshot")?;
+            anyhow::bail!("simulated serialization failure")
+        })
+        .is_err());
+        assert_eq!(fs::read(&path)?, before);
+        assert_eq!(load(dir.path()).unwrap().items.len(), state.items.len());
+        Ok(())
     }
 
     #[test]

@@ -178,10 +178,9 @@ fn isolated_real_nsz_patch_to_xci_without_intermediate_nsp() -> Result<()> {
             "XCI NCA/ticket differs: {name}"
         );
     }
-    let (_, cnmts, _) = cnmt::discover_game_metadata(
+    let (_, cnmts, _) = cnmt::discover_game_metadata_native(
         &output,
         &private.path().join("verify"),
-        &tool,
         &prod_keys,
         &cancel,
     )?;

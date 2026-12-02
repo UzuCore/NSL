@@ -1,6 +1,7 @@
 use crate::{
     crypto::{
         aes_ecb_decrypt_block, aes_ecb_encrypt_block, nca_ctr_xcrypt_range, nca_xts_transform,
+        nca_xts_transform_range,
     },
     formats::{
         bktr::{aes_ctr_ex_counter, collect_from_reader},
@@ -8,12 +9,18 @@ use crate::{
     },
     keys::KeySet,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub const NCA_XTS_HEADER_SIZE: usize = 0xC00;
@@ -39,6 +46,32 @@ pub struct NcaInfo {
     pub sections: Vec<NcaSection>,
 }
 
+impl NcaInfo {
+    /// A declared NCA3 size may omit outer package alignment, but must
+    /// never extend beyond the caller's bounded source region.
+    pub(crate) fn validate_region_size(&self, region_size: u64) -> Result<()> {
+        ensure!(
+            region_size >= NCA_XTS_HEADER_SIZE as u64,
+            "NCA header exceeds source region"
+        );
+        if &self.decrypted_header[0x200..0x204] == b"NCA3" {
+            let declared = u64::from_le_bytes(self.decrypted_header[0x208..0x210].try_into()?);
+            ensure!(
+                declared == 0 || declared <= region_size,
+                "NCA3 declared content size exceeds source region"
+            );
+        }
+        ensure!(
+            self.sections.iter().all(|s| s
+                .offset
+                .checked_add(s.size)
+                .is_some_and(|end| end <= region_size)),
+            "NCA section exceeds source region"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NczPlan {
     pub original_bytes: Vec<u8>,
@@ -55,6 +88,97 @@ pub struct CryptoSpan {
     pub size: u64,
     pub key: [u8; 16],
     pub counter: [u8; 16],
+}
+
+pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo> {
+    parse_decrypted_header(decode_header_bytes(encrypted_header, keys)?, false)
+}
+
+fn decode_header_bytes(encrypted_header: &[u8], keys: &KeySet) -> Result<Vec<u8>> {
+    if encrypted_header.len() < NCA_XTS_HEADER_SIZE {
+        bail!("NCA header is too short");
+    }
+    let header_key = keys
+        .prod_key("header_key")
+        .context("header_key is missing from prod.keys")?;
+    if header_key.len() != 32 {
+        bail!("header_key must be 32 bytes");
+    }
+    let mut header = encrypted_header[..NCA_XTS_HEADER_SIZE].to_vec();
+    nca_xts_transform(&mut header, header_key, false)?;
+    if !matches!(&header[0x200..0x204], b"NCA0" | b"NCA1" | b"NCA2" | b"NCA3") {
+        bail!("NCA magic mismatch");
+    }
+
+    Ok(header)
+}
+
+/// Explicit read-only compatibility for already decrypted NCA3 headers.
+/// Do not broaden the general encrypted-header reader: normalization and
+/// repacking callers must know which header representation they received.
+/// A clear header is accepted only when every present filesystem descriptor
+/// has a matching nonzero digest and the declared extents are bounded.
+pub(crate) fn read_extraction_header(data: &[u8], keys: &KeySet) -> Result<NcaInfo> {
+    if data.get(0x200..0x204) != Some(b"NCA3") {
+        ensure!(data.len() >= NCA_XTS_HEADER_SIZE, "NCA header is too short");
+        let header_key = keys
+            .prod_key("header_key")
+            .context("header_key unavailable")?;
+        let mut header = data[..NCA_XTS_HEADER_SIZE].to_vec();
+        // LibHac NcaHeader.DecryptHeader: decrypt the common header
+        // once, then select the correct FS-header tweak rule. NCA0
+        // stores these descriptors inside its separately encrypted body.
+        nca_xts_transform(&mut header[..0x400], header_key, false)?;
+        match &header[0x200..0x204] {
+            b"NCA2" => {
+                for sector in header[0x400..].as_chunks_mut::<0x200>().0 {
+                    nca_xts_transform(sector, header_key, false)?;
+                }
+            }
+            b"NCA0" => header[0x400..].fill(0),
+            b"NCA1" | b"NCA3" => {
+                nca_xts_transform_range(&mut header[0x400..], header_key, 0x400, false)?
+            }
+            _ => bail!("NCA magic mismatch"),
+        }
+        let info = parse_decrypted_header(header, true)?;
+        validate_extraction_fs_hashes(&info)?;
+        if &info.decrypted_header[0x200..0x204] == b"NCA2" {
+            ensure!(!info.sections.is_empty(), "Legacy NCA2 has no sections");
+            for sec in &info.sections {
+                let fs_at = 0x400 + sec.index * 0x200;
+                let hash_at = 0x280 + sec.index * 32;
+                let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+                crate::integrity::require_match(
+                    info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
+                    "NCA2 filesystem header digest mismatch",
+                )?;
+            }
+        }
+        return Ok(info);
+    }
+    ensure!(
+        data.len() >= NCA_XTS_HEADER_SIZE,
+        "Clear NCA3 header truncated"
+    );
+    let info = parse_decrypted_header(data[..NCA_XTS_HEADER_SIZE].to_vec(), true)?;
+    ensure!(!info.sections.is_empty(), "Clear NCA3 has no sections");
+    let declared = u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?);
+    ensure!(
+        declared >= NCA_XTS_HEADER_SIZE as u64,
+        "Clear NCA3 size missing"
+    );
+    for section in &info.sections {
+        let fs_at = 0x400 + section.index * 0x200;
+        let hash_at = 0x280 + section.index * 32;
+        let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+        crate::integrity::require_match(
+            u16::from_le_bytes(fs[..2].try_into()?) == 2
+                && info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
+            "Clear NCA3 filesystem header digest mismatch",
+        )?;
+    }
+    Ok(info)
 }
 
 /// Read-only NCA3 inspection checks declared descriptor digests before
@@ -77,22 +201,11 @@ pub(crate) fn validate_extraction_fs_hashes(info: &NcaInfo) -> Result<()> {
     Ok(())
 }
 
-pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo> {
-    if encrypted_header.len() < NCA_XTS_HEADER_SIZE {
-        bail!("NCA header is too short");
-    }
-    let header_key = keys
-        .prod_key("header_key")
-        .context("header_key is missing from prod.keys")?;
-    if header_key.len() != 32 {
-        bail!("header_key must be 32 bytes");
-    }
-    let mut header = encrypted_header[..NCA_XTS_HEADER_SIZE].to_vec();
-    nca_xts_transform(&mut header, header_key, false)?;
-    if !matches!(&header[0x200..0x204], b"NCA0" | b"NCA1" | b"NCA2" | b"NCA3") {
-        bail!("NCA magic mismatch");
-    }
-
+pub(crate) fn parse_decrypted_header(header: Vec<u8>, read_only_sparse: bool) -> Result<NcaInfo> {
+    ensure!(
+        header.len() == NCA_XTS_HEADER_SIZE,
+        "NCA header view has invalid size"
+    );
     let content_type = header[0x205];
     let key_area_index = header[0x207];
     let key_generation = header[0x206].max(header[0x220]);
@@ -126,6 +239,50 @@ pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo>
             encryption_type,
             counter,
         });
+    }
+
+    // NCA3 descriptors describe disjoint media-unit extents. Reject
+    // header aliases and overlapping sections before any caller reads
+    // or writes section data. Preserve historical zero-size descriptors,
+    // but a nonzero declaration must cover all section extents.
+    if &header[0x200..0x204] == b"NCA3" {
+        let declared = u64::from_le_bytes(header[0x208..0x210].try_into()?);
+        let mut extents = sections
+            .iter()
+            .map(|s| (s.offset, s.offset + s.size))
+            .collect::<Vec<_>>();
+        extents.sort_unstable();
+        ensure!(
+            extents
+                .first()
+                .is_none_or(|e| e.0 >= NCA_XTS_HEADER_SIZE as u64)
+                && extents.windows(2).all(|w| w[0].1 <= w[1].0),
+            "NCA3 sections overlap or alias the header"
+        );
+        // Sparse descriptors carry virtual section extents that can
+        // exceed the physical archive length. Only the read-only header
+        // entry point may defer this bound to the qualified sparse parser.
+        // All raw-copy, normalization and repacking callers stay strict.
+        let read_extent_fits = |section: &NcaSection| {
+            if section.offset + section.size <= declared {
+                return true;
+            }
+            if !read_only_sparse {
+                return false;
+            }
+            let at = 0x400 + section.index * 0x200;
+            let fs = &header[at..at + 0x200];
+            let digest_at = 0x280 + section.index * 32;
+            &fs[0x158..0x15c] == b"BKTR"
+                && fs[0x170..0x172].iter().any(|&b| b != 0)
+                && header[digest_at..digest_at + 32] == Sha256::digest(fs)[..]
+        };
+        ensure!(
+            declared == 0
+                || (declared >= NCA_XTS_HEADER_SIZE as u64
+                    && sections.iter().all(read_extent_fits)),
+            "NCA3 section exceeds declared content size"
+        );
     }
 
     Ok(NcaInfo {
@@ -174,6 +331,43 @@ pub fn derive_section_key(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 16]> {
         bail!("NCA key-area slot 2 is empty");
     }
     aes_ecb_decrypt_block(slot, kaek)
+}
+
+/// A rights-free NCA3 XTS section uses the first two key-area slots.
+/// Title-rights storage and other header generations remain unsupported.
+pub(crate) fn derive_xts_section_key(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 32]> {
+    derive_xts_section_key_impl(info, keys, false)
+}
+
+/// Historical NCA2 has the same rights-free section key slots.
+/// Its filesystem header must already have passed the legacy header digest
+/// checks. Only the authenticated same-size CNMT editor may also reuse this
+/// read key; general archive writers continue to require NCA3.
+pub(crate) fn derive_xts_section_key_for_read(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 32]> {
+    derive_xts_section_key_impl(info, keys, true)
+}
+
+fn derive_xts_section_key_impl(
+    info: &NcaInfo,
+    keys: &KeySet,
+    legacy_read: bool,
+) -> Result<[u8; 32]> {
+    ensure!(
+        (&info.decrypted_header[0x200..0x204] == b"NCA3"
+            || (legacy_read && &info.decrypted_header[0x200..0x204] == b"NCA2"))
+            && info.rights_id.iter().all(|&b| b == 0)
+            && info.key_area_index <= 2,
+        "unsupported XTS key-area layout"
+    );
+    let kaek = get_kaek(keys, info.key_area_index, info.key_generation.max(1) - 1)?;
+    let mut key = [0; 32];
+    for i in 0..2 {
+        let slot = &info.decrypted_header[0x300 + 16 * i..0x310 + 16 * i];
+        ensure!(slot.iter().any(|&b| b != 0), "XTS key-area slot is empty");
+        key[16 * i..16 * (i + 1)].copy_from_slice(&aes_ecb_decrypt_block(slot, kaek)?);
+    }
+    ensure!(key[..16] != key[16..], "XTS key halves must be distinct");
+    Ok(key)
 }
 
 pub fn recrypt_header(
@@ -226,42 +420,11 @@ pub fn recrypt_header(
     Ok(output)
 }
 
-/// Restore the original rights-managed NCA header used by legacy NSRP NCZ files.
-/// The candidate is written only when the full reconstructed NCA SHA-256 matches
-/// the hash recorded in CNMT, so normal rights-free NCA files are never guessed.
-pub fn restore_legacy_rights_header_for_hash(
-    path: &Path,
-    title_id: &str,
-    expected_hash: &[u8; 32],
-    keys: &KeySet,
-) -> Result<bool> {
-    let size = std::fs::metadata(path)?.len();
-    restore_legacy_rights_header_region_for_hash(path, 0, size, title_id, expected_hash, keys)
-}
-
-pub fn restore_legacy_rights_header_region_for_hash(
-    path: &Path,
-    offset: u64,
-    size: u64,
-    title_id: &str,
-    expected_hash: &[u8; 32],
-    keys: &KeySet,
-) -> Result<bool> {
-    restore_legacy_rights_header_region_policy(
-        path,
-        offset,
-        size,
-        title_id,
-        expected_hash,
-        keys,
-        false,
-    )
-}
-
 /// Only recover the retail Rights ID if the caller has a matching title key.
 /// Legacy ticketless NCZ headers can be bootable as-is, but restoring a
 /// retail Rights ID without its title key makes the merged NSP/NSZ fail to
-/// launch. This policy is deliberately limited to the patch packaging path.
+/// launch. Packaging paths such as patching and splitting must only use this
+/// policy when the corresponding title key is available.
 pub fn restore_legacy_rights_header_region_if_key_available(
     path: &Path,
     offset: u64,
@@ -270,43 +433,202 @@ pub fn restore_legacy_rights_header_region_if_key_available(
     expected_hash: &[u8; 32],
     keys: &KeySet,
 ) -> Result<bool> {
-    restore_legacy_rights_header_region_policy(
+    restore_legacy_rights_header_region_cancelable(
         path,
         offset,
         size,
         title_id,
         expected_hash,
         keys,
-        true,
+        &AtomicBool::new(false),
     )
 }
 
-fn restore_legacy_rights_header_region_policy(
+/// Packaging paths can cancel even while hashing a multi-GiB candidate.
+pub(crate) fn restore_legacy_rights_header_region_cancelable(
     path: &Path,
     offset: u64,
     size: u64,
     title_id: &str,
     expected_hash: &[u8; 32],
     keys: &KeySet,
-    require_title_key: bool,
+    cancel: &AtomicBool,
 ) -> Result<bool> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     if size < NCA_XTS_HEADER_SIZE as u64 {
         return Ok(false);
     }
-
-    let mut reader = BufReader::with_capacity(8 * 1024 * 1024, File::open(path)?);
+    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+    ensure!(
+        offset
+            .checked_add(size)
+            .is_some_and(|end| end <= reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0)),
+        "Historical NCA region outside input"
+    );
     reader.seek(SeekFrom::Start(offset))?;
     let mut encrypted_header = vec![0u8; NCA_XTS_HEADER_SIZE];
     reader.read_exact(&mut encrypted_header)?;
     let info = decrypt_header(&encrypted_header, keys)?;
-
     if info.rights_id.iter().any(|&byte| byte != 0) {
         return Ok(false);
     }
-    if hash_region_with_header(&mut reader, offset, size, &encrypted_header)? == *expected_hash {
+
+    // With no matching title key there is nothing we may write. Avoid
+    // hashing an arbitrarily large rights-free body merely to return false.
+    let mut candidates = legacy_retail_header_candidates(&info, title_id, keys, true)?;
+    if candidates.is_empty() {
         return Ok(false);
     }
+    let fuse = fuse_candidate_hashes(size);
+    let mut scratch = vec![0u8; (size - NCA_XTS_HEADER_SIZE as u64).clamp(1, 1024 * 1024) as usize];
+    // Prefer the original header. A bounded pool lets large members share
+    // one scan; small or CPU-constrained workloads retain exact-first.
+    if fuse {
+        candidates.insert(0, encrypted_header);
+    } else if match_hash_headers(
+        &mut reader,
+        offset,
+        size,
+        std::slice::from_ref(&encrypted_header),
+        expected_hash,
+        cancel,
+        &mut scratch,
+    )?
+    .is_some()
+    {
+        return Ok(false);
+    }
+    let Some(index) = match_hash_headers(
+        &mut reader,
+        offset,
+        size,
+        &candidates,
+        expected_hash,
+        cancel,
+        &mut scratch,
+    )?
+    else {
+        return Ok(false);
+    };
+    if fuse && index == 0 {
+        return Ok(false);
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&candidates[index])?;
+    file.flush()?;
+    Ok(true)
+}
 
+/// Authenticate a previously ticketless NCZ/NCA without changing its
+/// executable header. Some legacy NCZ writers replaced the original retail
+/// rights header with working key-area crypto while retaining the retail NCA
+/// hash in CNMT. Accept that format only if restoring the exact historical
+/// header *in the hash calculation* reproduces the full CNMT SHA-256.
+///
+/// This is never a general SHA bypass. It returns false for corruption,
+/// unrecognized headers, or candidate hashes that do not match CNMT. The
+/// original input and the bootable rights-free output remain byte-identical.
+pub fn validate_legacy_ticketless_nca_region_for_hash(
+    path: &Path,
+    offset: u64,
+    size: u64,
+    title_id: &str,
+    expected_hash: &[u8; 32],
+    keys: &KeySet,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<bool> {
+    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+    validate_legacy_ticketless_nca_reader_for_hash(
+        &mut reader,
+        offset,
+        size,
+        title_id,
+        expected_hash,
+        keys,
+        cancel,
+    )
+}
+
+/// Read-only hash comparison for private staged files. Preserve the
+/// caller's cursor and never rewrite a source header.
+pub(crate) fn validate_legacy_ticketless_nca_reader_for_hash<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    title_id: &str,
+    expected_hash: &[u8; 32],
+    keys: &KeySet,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<bool> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let position = reader.stream_position()?;
+    let result = (|| -> Result<bool> {
+        let candidates = legacy_hash_headers(reader, offset, size, title_id, keys)?;
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let mut scratch = vec![0u8; 1024 * 1024];
+        Ok(match_hash_headers(
+            reader,
+            offset,
+            size,
+            &candidates,
+            expected_hash,
+            cancel,
+            &mut scratch,
+        )?
+        .is_some())
+    })();
+    reader.seek(SeekFrom::Start(position))?;
+    result
+}
+
+/// Candidate historical headers for hash comparison only. The returned
+/// bytes are not a license to publish a modified rights header.
+pub(crate) fn legacy_hash_headers<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    title_id: &str,
+    keys: &KeySet,
+) -> Result<Vec<Vec<u8>>> {
+    Ok(
+        legacy_hash_headers_with_original(reader, offset, size, title_id, keys)?
+            .map_or_else(Vec::new, |(_, candidates)| candidates),
+    )
+}
+
+pub(crate) type HistoricalHashHeaders = (Vec<u8>, Vec<Vec<u8>>);
+
+pub(crate) fn legacy_hash_headers_with_original<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    title_id: &str,
+    keys: &KeySet,
+) -> Result<Option<HistoricalHashHeaders>> {
+    if size < NCA_XTS_HEADER_SIZE as u64 {
+        return Ok(None);
+    }
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut original = vec![0u8; NCA_XTS_HEADER_SIZE];
+    reader.read_exact(&mut original)?;
+    let info = decrypt_header(&original, keys)?;
+    if info.rights_id.iter().any(|&b| b != 0) {
+        return Ok(None);
+    }
+    let candidates = legacy_retail_header_candidates(&info, title_id, keys, false)?;
+    Ok(Some((original, candidates)))
+}
+
+fn legacy_retail_header_candidates(
+    info: &NcaInfo,
+    title_id: &str,
+    keys: &KeySet,
+    require_title_key: bool,
+) -> Result<Vec<Vec<u8>>> {
     let title_bytes = hex::decode(title_id.trim()).context("CNMT Title ID hex 오류")?;
     if title_bytes.len() != 8 {
         bail!("CNMT Title ID 길이 오류: {title_id}");
@@ -314,17 +636,15 @@ fn restore_legacy_rights_header_region_policy(
     let header_key = keys
         .prod_key("header_key")
         .context("header_key is missing from prod.keys")?;
-
     let mut rights_last_candidates = vec![info.key_generation, 0];
     rights_last_candidates.dedup();
+    let mut candidates = Vec::new();
     for rights_last in rights_last_candidates {
         if require_title_key {
             let mut candidate_id = [0u8; 16];
             candidate_id[..8].copy_from_slice(&title_bytes);
             candidate_id[15] = rights_last;
             if keys.title_key(&candidate_id).is_none() {
-                // Skipping this legacy header conversion keeps the known
-                // working ticketless crypto accessible to Eden.
                 continue;
             }
         }
@@ -333,43 +653,138 @@ fn restore_legacy_rights_header_region_policy(
         plain[0x230..0x238].copy_from_slice(&title_bytes);
         plain[0x23f] = rights_last;
         plain[0x300..0x340].fill(0);
-
-        let mut candidate = plain;
-        nca_xts_transform(&mut candidate, header_key, true)?;
-        if hash_region_with_header(&mut reader, offset, size, &candidate)? != *expected_hash {
-            continue;
-        }
-
-        let mut file = OpenOptions::new().write(true).open(path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&candidate)?;
-        file.flush()?;
-        return Ok(true);
+        nca_xts_transform(&mut plain, header_key, true)?;
+        candidates.push(plain);
     }
-    Ok(false)
+    Ok(candidates)
 }
 
-fn hash_region_with_header(
-    reader: &mut BufReader<File>,
+// Independent SHA-256 states cannot share the SHA compression result, but
+// they can consume the same immutable chunk concurrently. Reuse a small
+// dedicated pool across all members; never create one pool per NCA or use
+// the unrestricted global Rayon pool. If pool construction fails, the
+// exact serial path remains available.
+fn candidate_hash_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = num_cpus::get().min(3);
+        (workers >= 2)
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .thread_name(|i| format!("nsrp-nca-hash-{i}"))
+                    .build()
+                    .ok()
+            })
+            .flatten()
+    })
+    .as_ref()
+}
+
+/// Fusing exact and speculative historical states trades extra CPU for a
+/// saved read. Do not impose that tradeoff on small members or low-core
+/// machines, and fall back if the reusable pool is unavailable.
+pub(crate) fn fuse_candidate_hashes(size: u64) -> bool {
+    size.saturating_sub(NCA_XTS_HEADER_SIZE as u64) >= 8 * 1024 * 1024
+        && num_cpus::get() >= 3
+        && candidate_hash_pool().is_some()
+}
+
+pub(crate) fn candidate_pool_for_body(
+    body_size: u64,
+    candidates: usize,
+    scratch_len: usize,
+) -> Option<&'static rayon::ThreadPool> {
+    (candidates > 1 && body_size >= 8 * 1024 * 1024 && scratch_len >= 256 * 1024)
+        .then(candidate_hash_pool)
+        .flatten()
+}
+
+pub(crate) fn update_candidate_hashes(
+    hashes: &mut [Sha256],
+    bytes: &[u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
+    if let Some(pool) = pool.filter(|_| hashes.len() > 1 && bytes.len() >= 256 * 1024) {
+        pool.install(|| hashes.par_iter_mut().for_each(|hash| hash.update(bytes)));
+    } else {
+        for hash in hashes {
+            hash.update(bytes);
+        }
+    }
+}
+
+/// Hash one immutable body against multiple exact candidate headers.
+/// Callers own the reader cursor; public wrappers restore it if required.
+pub(crate) fn match_hash_headers<R: Read + Seek>(
+    reader: &mut R,
     offset: u64,
     size: u64,
-    header: &[u8],
-) -> Result<[u8; 32]> {
-    if header.len() < NCA_XTS_HEADER_SIZE {
-        bail!("NCA header hash input is too short");
+    headers: &[Vec<u8>],
+    expected: &[u8; 32],
+    cancel: &AtomicBool,
+    scratch: &mut [u8],
+) -> Result<Option<usize>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if headers.is_empty() {
+        return Ok(None);
     }
-    let mut hash = Sha256::new();
-    hash.update(&header[..NCA_XTS_HEADER_SIZE]);
+    ensure!(
+        size >= NCA_XTS_HEADER_SIZE as u64 && offset.checked_add(size).is_some(),
+        "Invalid NCA hash extent"
+    );
+    ensure!(
+        !scratch.is_empty() && headers.iter().all(|h| h.len() == NCA_XTS_HEADER_SIZE),
+        "Invalid candidate header or scratch size"
+    );
+    let mut hashes = headers
+        .iter()
+        .map(|header| {
+            let mut h = Sha256::new();
+            h.update(header);
+            h
+        })
+        .collect::<Vec<_>>();
     reader.seek(SeekFrom::Start(offset + NCA_XTS_HEADER_SIZE as u64))?;
     let mut left = size - NCA_XTS_HEADER_SIZE as u64;
-    let mut buffer = vec![0u8; 8 * 1024 * 1024];
-    while left > 0 {
-        let take = left.min(buffer.len() as u64) as usize;
-        reader.read_exact(&mut buffer[..take])?;
-        hash.update(&buffer[..take]);
-        left -= take as u64;
+    // Small members are cheaper inline. Keep the pool bounded to three
+    // workers even if a caller provides a larger candidate list.
+    let pool = candidate_pool_for_body(left, hashes.len(), scratch.len());
+    let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
+    let mut read_time = Duration::ZERO;
+    let mut hash_time = Duration::ZERO;
+    while left != 0 {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let n = left.min(scratch.len() as u64) as usize;
+        let started = trace.then(Instant::now);
+        reader.read_exact(&mut scratch[..n])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        if let Some(started) = started {
+            read_time += started.elapsed();
+        }
+        let started = trace.then(Instant::now);
+        update_candidate_hashes(&mut hashes, &scratch[..n], pool);
+        if let Some(started) = started {
+            hash_time += started.elapsed();
+        }
+        left -= n as u64;
     }
-    Ok(hash.finalize().into())
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let matched = hashes
+        .into_iter()
+        .position(|h| h.finalize().as_slice() == expected);
+    if trace {
+        eprintln!(
+            "STAGE4358_HEADER_HASH_PROFILE bytes={} candidates={} read_ms={} hash_ms={} matched={} parallel={}",
+            size - NCA_XTS_HEADER_SIZE as u64,
+            headers.len(),
+            read_time.as_millis(),
+            hash_time.as_millis(),
+            matched.is_some(),
+            pool.is_some()
+        );
+    }
+    Ok(matched)
 }
 
 pub fn make_ncz_plan(nca_head_4000: &[u8], nca_size: u64, keys: &KeySet) -> Result<NczPlan> {
@@ -539,6 +954,14 @@ pub fn make_ncz_plan_from_reader<R: Read + Seek>(
     }
     sections.sort_by_key(|section| section.offset);
     spans.sort_by_key(|span| span.offset);
+    // A plan must describe the complete reconstructible archive extent.
+    // Unsupported trailing data stays raw via the callers' existing fallback.
+    ensure!(
+        crate::formats::ncz::validated_ncz_body_size(&sections)?
+            .checked_add(NCA_NCZ_HEADER_SIZE as u64)
+            == Some(nca_size),
+        "NCA layout has unrepresentable NCZ trailing storage"
+    );
 
     Ok(NczPlan {
         original_bytes,
@@ -550,6 +973,53 @@ pub fn make_ncz_plan_from_reader<R: Read + Seek>(
     })
 }
 
+/// Validated view of a compression plan's immutable CTR extents. Generated
+/// plans are sorted/nonoverlapping (including fragmented BKTR). Select only
+/// intersecting extents in O(log n + k) per chunk, instead of scanning the
+/// whole mapping table for every MiB of a large Program NCA.
+#[derive(Clone, Copy)]
+pub(crate) struct CryptoSpanIndex<'a> {
+    spans: &'a [CryptoSpan],
+    ordered: bool,
+}
+impl<'a> CryptoSpanIndex<'a> {
+    pub(crate) fn new(spans: &'a [CryptoSpan], extent: u64) -> Result<Self> {
+        let mut end = 0;
+        let mut ordered = true;
+        for span in spans {
+            let next = span
+                .offset
+                .checked_add(span.size)
+                .context("NCA crypto span overflow")?;
+            ensure!(next <= extent, "NCA crypto span exceeds source");
+            ordered &= span.offset >= end;
+            end = next;
+        }
+        // Preserve the public helper's semantics for hand-built plans that
+        // contain overlapping or unordered ranges. Real NCA plans use the
+        // logarithmic path and do not allocate another table.
+        Ok(Self { spans, ordered })
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+    pub(crate) fn apply(self, chunk: &mut [u8], absolute: u64) -> Result<()> {
+        let end = absolute
+            .checked_add(chunk.len() as u64)
+            .context("chunk range overflow")?;
+        let spans = if self.ordered {
+            let first = self
+                .spans
+                .partition_point(|span| span.offset + span.size <= absolute);
+            let count = self.spans[first..].partition_point(|span| span.offset < end);
+            &self.spans[first..first + count]
+        } else {
+            self.spans
+        };
+        decrypt_chunk_in_place(chunk, absolute, spans)
+    }
+}
+
 pub fn decrypt_chunk_in_place(
     chunk: &mut [u8],
     absolute_offset: u64,
@@ -559,7 +1029,10 @@ pub fn decrypt_chunk_in_place(
         .checked_add(chunk.len() as u64)
         .context("chunk range overflow")?;
     for span in spans {
-        let span_end = span.offset + span.size;
+        let span_end = span
+            .offset
+            .checked_add(span.size)
+            .context("NCA crypto span overflow")?;
         let start = absolute_offset.max(span.offset);
         let end = chunk_end.min(span_end);
         if start >= end {
@@ -606,6 +1079,130 @@ mod tests {
             prod,
             title: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn stage9351_indexed_crypto_matches_linear_fragmented_and_unordered() -> Result<()> {
+        let spans = (0..8192u64)
+            .map(|i| CryptoSpan {
+                offset: 0x4000 + i * 97,
+                size: 73,
+                key: [i as u8; 16],
+                counter: [((i / 3) % 251) as u8; 16],
+            })
+            .collect::<Vec<_>>();
+        let extent = 0x4000 + 8192 * 97;
+        let indexed = CryptoSpanIndex::new(&spans, extent)?;
+        for (offset, len) in [
+            (0, 0),
+            (0x3ff1, 113),
+            (0x4000 + 7000 * 97 + 17, 1111),
+            (0x4000 + 4095 * 97 - 29, 5733),
+            (extent - 101, 101),
+            (extent, 17),
+        ] {
+            let mut actual = vec![0x5a; len];
+            let mut reference = actual.clone();
+            decrypt_chunk_in_place(&mut reference, offset, &spans)?;
+            indexed.apply(&mut actual, offset)?;
+            assert_eq!(actual, reference);
+        }
+        let unordered = vec![spans[10].clone(), spans[3].clone(), spans[10].clone()];
+        let mut actual = [0x93; 4096];
+        let mut reference = actual;
+        decrypt_chunk_in_place(&mut reference, 0x4000, &unordered)?;
+        CryptoSpanIndex::new(&unordered, extent)?.apply(&mut actual, 0x4000)?;
+        assert_eq!(actual, reference);
+        assert!(CryptoSpanIndex::new(&spans, 0x4000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "synthetic fragmented CTR lookup benchmark; separate from regression suite"]
+    fn stage9352_indexed_crypto_lookup_benchmark() -> Result<()> {
+        let spans = (0..32768u64)
+            .map(|i| CryptoSpan {
+                offset: i * 8192,
+                size: 4096,
+                key: [0x31; 16],
+                counter: [i as u8; 16],
+            })
+            .collect::<Vec<_>>();
+        let index = CryptoSpanIndex::new(&spans, 32768 * 8192)?;
+        let mut expected = None;
+        for indexed in [false, true, true, false] {
+            let start = std::time::Instant::now();
+            let mut digest = Sha256::new();
+            for i in (0..32768u64).step_by(11) {
+                let offset = i * 8192 + 3977;
+                let mut data = [0x47; 256];
+                if indexed {
+                    index.apply(&mut data, offset)?;
+                } else {
+                    decrypt_chunk_in_place(&mut data, offset, &spans)?;
+                }
+                digest.update(data);
+            }
+            let hash: [u8; 32] = digest.finalize().into();
+            if let Some(expected) = expected {
+                assert_eq!(hash, expected);
+            } else {
+                expected = Some(hash);
+            }
+            println!(
+                "STAGE9352_CRYPTO indexed={indexed} spans={} queries={} elapsed_us={} digest={}",
+                spans.len(),
+                32768u64.div_ceil(11),
+                start.elapsed().as_micros(),
+                hex::encode(hash)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage8502_overflowing_crypto_span_is_rejected() {
+        let span = CryptoSpan {
+            offset: u64::MAX - 3,
+            size: 8,
+            key: [0; 16],
+            counter: [0; 16],
+        };
+        let mut bytes = [0x81; 16];
+        assert!(decrypt_chunk_in_place(&mut bytes, 0, &[span]).is_err());
+        assert_eq!(bytes, [0x81; 16]);
+    }
+
+    #[test]
+    fn stage247_nca3_rejects_overlapping_header_and_declared_extents() -> Result<()> {
+        let keys = synthetic_keys();
+        let mut h = vec![0u8; NCA_XTS_HEADER_SIZE];
+        h[0x200..0x204].copy_from_slice(b"NCA3");
+        h[0x208..0x210].copy_from_slice(&0x8000u64.to_le_bytes());
+        let set = |h: &mut [u8], i: usize, from: u32, to: u32| {
+            let at = 0x240 + 0x10 * i;
+            h[at..at + 4].copy_from_slice(&from.to_le_bytes());
+            h[at + 4..at + 8].copy_from_slice(&to.to_le_bytes());
+        };
+        let decode = |h: &[u8]| -> Result<NcaInfo> {
+            let mut encrypted = h.to_vec();
+            nca_xts_transform(&mut encrypted, keys.prod_key("header_key").unwrap(), true)?;
+            decrypt_header(&encrypted, &keys)
+        };
+        set(&mut h, 0, 0x20, 0x30);
+        set(&mut h, 1, 0x30, 0x40);
+        let valid = decode(&h)?;
+        valid.validate_region_size(0x8000)?;
+        assert!(valid.validate_region_size(0x7fff).is_err());
+        set(&mut h, 1, 0x2f, 0x40);
+        assert!(decode(&h).is_err());
+        set(&mut h, 1, 0x30, 0x41);
+        assert!(decode(&h).is_err());
+        set(&mut h, 1, 1, 5);
+        assert!(decode(&h).is_err());
+        set(&mut h, 1, 0, 0);
+        assert!(decode(&h).is_ok());
+        Ok(())
     }
 
     #[test]
@@ -684,6 +1281,19 @@ mod tests {
         with_title_key
             .title
             .insert(title_id.to_ascii_uppercase(), vec![0x77; 16]);
+        assert!(
+            restore_legacy_rights_header_region_cancelable(
+                &target,
+                0,
+                NCA_XTS_HEADER_SIZE as u64,
+                title_id,
+                &expected_hash,
+                &with_title_key,
+                &AtomicBool::new(true),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&target)?, ticketless_header);
         assert!(restore_legacy_rights_header_region_if_key_available(
             &target,
             0,
@@ -695,31 +1305,279 @@ mod tests {
         assert_eq!(std::fs::read(target)?, retail_header);
         Ok(())
     }
+
     #[test]
-    fn stage191_declared_nca3_fs_digest_mismatch_is_not_unsupported_layout() -> Result<()> {
-        let mut raw = vec![0u8; NCA_XTS_HEADER_SIZE];
-        raw[0x200..0x204].copy_from_slice(b"NCA3");
-        let mut info = NcaInfo {
-            decrypted_header: raw,
-            content_type: 1,
-            key_generation: 0,
-            key_area_index: 0,
-            rights_id: [0; 16],
-            sections: vec![NcaSection {
-                index: 0,
-                offset: 0xc00,
-                size: 0x200,
-                encryption_type: 1,
-                counter: [0; 16],
-            }],
+    fn stage4358_candidate_hashes_share_one_body_read_and_observe_cancellation() -> Result<()> {
+        use std::io::Cursor;
+        struct Counted<'a> {
+            inner: Cursor<Vec<u8>>,
+            read: usize,
+            stop: Option<&'a AtomicBool>,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(bytes)?;
+                self.read += n;
+                if let Some(stop) = self.stop {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let offset = 37;
+        let size = NCA_XTS_HEADER_SIZE + 64 * 1024 + 17;
+        let body: Vec<u8> = (0..size - NCA_XTS_HEADER_SIZE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut source = vec![0xa5; offset + NCA_XTS_HEADER_SIZE];
+        source.extend_from_slice(&body);
+        source.extend_from_slice(b"outside member");
+        let headers = vec![
+            vec![0x31; NCA_XTS_HEADER_SIZE],
+            vec![0x53; NCA_XTS_HEADER_SIZE],
+        ];
+        let mut wanted = Sha256::new();
+        wanted.update(&headers[1]);
+        wanted.update(&body);
+        let wanted: [u8; 32] = wanted.finalize().into();
+        let cancel = AtomicBool::new(false);
+        let mut reader = Counted {
+            inner: Cursor::new(source.clone()),
+            read: 0,
+            stop: None,
         };
-        validate_extraction_fs_hashes(&info)?;
-        let digest = Sha256::digest(&info.decrypted_header[0x400..0x600]);
-        info.decrypted_header[0x280..0x2a0].copy_from_slice(&digest);
-        validate_extraction_fs_hashes(&info)?;
-        info.decrypted_header[0x402] ^= 1;
-        let error = validate_extraction_fs_hashes(&info).unwrap_err();
-        assert!(crate::integrity::is_mismatch(&error));
+        let mut scratch = vec![0; 4097];
+        assert_eq!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64,
+                &headers,
+                &wanted,
+                &cancel,
+                &mut scratch
+            )?,
+            Some(1)
+        );
+        assert_eq!(reader.read, body.len());
+        reader.read = 0;
+        assert_eq!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64,
+                &headers,
+                &[0x19; 32],
+                &cancel,
+                &mut scratch
+            )?,
+            None
+        );
+        assert_eq!(reader.read, body.len());
+        reader.read = 0;
+        assert_eq!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64,
+                &[],
+                &wanted,
+                &cancel,
+                &mut scratch
+            )?,
+            None
+        );
+        assert_eq!(reader.read, 0);
+        reader.stop = Some(&cancel);
+        assert!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64,
+                &headers,
+                &wanted,
+                &cancel,
+                &mut scratch
+            )
+            .is_err()
+        );
+        assert!(reader.read < body.len());
+        assert_eq!(reader.inner.get_ref(), &source);
+        cancel.store(false, Ordering::Relaxed);
+        reader.stop = None;
+        assert!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64 + 1000,
+                &headers,
+                &wanted,
+                &cancel,
+                &mut scratch
+            )
+            .is_err()
+        );
+        assert!(
+            match_hash_headers(
+                &mut reader,
+                u64::MAX,
+                size as u64,
+                &headers,
+                &wanted,
+                &cancel,
+                &mut scratch
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage4810_parallel_candidate_hashes_match_serial_and_reference() -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
+        let heads = [
+            vec![0x1a; NCA_XTS_HEADER_SIZE],
+            vec![0x4b; NCA_XTS_HEADER_SIZE],
+            vec![0x8c; NCA_XTS_HEADER_SIZE],
+        ];
+        let body: Vec<u8> = (0..(3 * 1024 * 1024 + 37))
+            .map(|i| ((i * 31 + i / 251) % 256) as u8)
+            .collect();
+        let seeds = || {
+            heads
+                .iter()
+                .map(|header| {
+                    let mut hash = Sha256::new();
+                    hash.update(header);
+                    hash
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut serial = seeds();
+        let mut parallel = seeds();
+        for chunk in body.chunks(1024 * 1024 + 3) {
+            update_candidate_hashes(&mut serial, chunk, None);
+            update_candidate_hashes(&mut parallel, chunk, Some(&pool));
+        }
+        for ((a, b), header) in serial.into_iter().zip(parallel).zip(heads) {
+            let mut independent = header;
+            independent.extend_from_slice(&body);
+            assert_eq!(a.finalize(), Sha256::digest(&independent));
+            assert_eq!(b.finalize(), Sha256::digest(&independent));
+        }
+        // The first match must remain the original header if candidates
+        // contain identical bytes; neither hashing path can write input.
+        let mut source = heads_for_test(&body);
+        let size = source.get_ref().len() as u64;
+        let digest: [u8; 32] = Sha256::digest(source.get_ref()).into();
+        let headers = vec![vec![0x1a; NCA_XTS_HEADER_SIZE]; 2];
+        let mut scratch = vec![0; 1024 * 1024];
+        assert_eq!(
+            match_hash_headers(
+                &mut source,
+                0,
+                size,
+                &headers,
+                &digest,
+                &AtomicBool::new(false),
+                &mut scratch
+            )?,
+            Some(0)
+        );
+        Ok(())
+    }
+
+    fn heads_for_test(body: &[u8]) -> std::io::Cursor<Vec<u8>> {
+        let mut data = vec![0x1a; NCA_XTS_HEADER_SIZE];
+        data.extend_from_slice(body);
+        std::io::Cursor::new(data)
+    }
+
+    #[test]
+    fn stage71_authenticates_legacy_ticketless_nca_without_mutating_it() -> Result<()> {
+        use std::{fs, sync::atomic::AtomicBool};
+        let keys = synthetic_keys();
+        let title_id = "01006d901dbc6800";
+        let mut plain = vec![0u8; NCA_XTS_HEADER_SIZE];
+        plain[0x200..0x204].copy_from_slice(b"NCA3");
+        plain[0x205] = 0;
+        plain[0x206] = 1;
+        plain[0x300..0x340].fill(0x44);
+        let mut rights_free = plain.clone();
+        let header_key = keys.prod_key("header_key").unwrap();
+        nca_xts_transform(&mut rights_free, header_key, true)?;
+        let mut retail = plain;
+        retail[0x230..0x238].copy_from_slice(&hex::decode(title_id)?);
+        retail[0x23f] = 1;
+        retail[0x300..0x340].fill(0);
+        nca_xts_transform(&mut retail, header_key, true)?;
+        let mut body = vec![0u8; 0x25000];
+        for (i, byte) in body.iter_mut().enumerate() {
+            *byte = ((i * 13 + 23) % 251) as u8;
+        }
+        let mut full_retail = retail;
+        full_retail.extend_from_slice(&body);
+        let expected_hash: [u8; 32] = Sha256::digest(&full_retail).into();
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("parent_container.bin");
+        let padding = vec![0xA5; 0x200];
+        let mut input = padding.clone();
+        input.extend_from_slice(&rights_free);
+        input.extend_from_slice(&body);
+        fs::write(&file, &input)?;
+        let cancel = AtomicBool::new(false);
+        let start = padding.len() as u64;
+        let size = (rights_free.len() + body.len()) as u64;
+        assert!(validate_legacy_ticketless_nca_region_for_hash(
+            &file,
+            start,
+            size,
+            title_id,
+            &expected_hash,
+            &keys,
+            &cancel,
+        )?);
+        assert_eq!(fs::read(&file)?, input, "Verification must be read-only");
+
+        // Wrong title and a single-byte body mutation must remain rejected.
+        assert!(!validate_legacy_ticketless_nca_region_for_hash(
+            &file,
+            start,
+            size,
+            "01006d901dbc6000",
+            &expected_hash,
+            &keys,
+            &cancel,
+        )?);
+        let flipped = start as usize + NCA_XTS_HEADER_SIZE + 0x101;
+        input[flipped] ^= 0x42;
+        fs::write(&file, &input)?;
+        assert!(!validate_legacy_ticketless_nca_region_for_hash(
+            &file,
+            start,
+            size,
+            title_id,
+            &expected_hash,
+            &keys,
+            &cancel,
+        )?);
+        assert!(
+            validate_legacy_ticketless_nca_region_for_hash(
+                &file,
+                start,
+                size,
+                title_id,
+                &expected_hash,
+                &keys,
+                &AtomicBool::new(true),
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

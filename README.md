@@ -4,9 +4,9 @@
 
 **[최신 버전 다운로드](https://github.com/UzuCore/NSL/releases/latest)** · **[전체 릴리스](https://github.com/UzuCore/NSL/releases)** · **[수동 빌드 실행](https://github.com/UzuCore/NSL/actions/workflows/windows-build.yml)**
 
-> **Release and development status (checked 2026-11-23 KST)**
+> **배포 및 개발 기준 (2026-12-02)**
 >
-> **Latest public GitHub Release:** [r23, published 2026-11-20](https://github.com/UzuCore/NSL/releases/tag/build-20261120-173343-KST-r23), commit `1a10531`. **Development source:** Stage 40 (2026-11-23), tracked on the `main` branch; see commit history for its exact revision. Local `target/release/nsl.exe` is a separate developer build, NOT the public ZIP. New `main` commits do not automatically publish a release; the app updater only consumes published GitHub Releases. A newly merged, signed XCI/XCZ Eden boot, real NTFS error 112, SMB interruption and physical power loss still require independent verification.
+> 이전 확정 배포는 [Build 29 (2026-11-29)](https://github.com/UzuCore/NSL/releases/tag/build-20261129-105438-KST-r29), `bd70e6f`입니다. 최신 배포는 상단 Releases 링크에서 확인하세요. 소스 변경과 배포는 별도이며 GitHub Actions 검증 후 공개 ZIP을 게시합니다.
 
 ## 주요 기능
 
@@ -23,8 +23,8 @@
 | 성능·안정성 | 목록 가상화, 비동기 이미지 로딩, 증분 스캔, 타이틀 DB 검증 캐시, NCZ 지연 디코딩, 작업 진행률·취소, 중복 실행 보호 |
 | 업데이트 | GitHub Releases의 검증된 ZIP을 이용한 프로그램 자체 업데이트 |
 
-게임 파일을 분석하고 압축 형식을 변환하는 주요 기능은 **Rust로 직접 구현**되어 있으며, 별도의 Python 실행 환경이나 `nstool`, `hactool`, `nsz.exe` 설치가 필요하지 않습니다.
-컨테이너 인덱스 파서는 NSRP의 MIT 라이선스 Rust 코드를 참고해 NSL의 NSP/NSZ·XCI/XCZ 읽기 경로에 통합했습니다. **롬 분석·압축 변환에 외부 콘솔 도구를 실행하지 않으며**, 탐색기 열기·사용자 지정 에뮬레이터 실행·자체 업데이트에 필요한 Windows 시스템 프로그램 호출은 별도로 유지됩니다.
+게임 파일을 분석하고 압축 형식을 변환하는 주요 기능은 **Rust로 직접 구현**되어 있으며, 별도의 Python 실행 환경이나 `nstool`, `hactool`, `hactoolnet`, `hacbuild`, `nsz.exe`, `7z.exe` 등 외부 ROM 도구 설치가 필요하지 않습니다.
+NSRP Stage 11000 (`6c63524`)의 MIT 네이티브 코어를 `vendor/nsrp-core`에 통합합니다. NSL 전용 메타데이터·병합 API는 외부 도구 경로를 요구하지 않으며, 키가 있을 때 일반 압축 해제에도 최신 네이티브 무결성 검증·복원 경로를 사용합니다. **롬 분석·압축 변환에 외부 콘솔 도구를 실행하지 않으며**, 탐색기 열기·사용자 지정 에뮬레이터 실행·자체 업데이트에 필요한 Windows 시스템 프로그램 호출은 별도로 유지됩니다.
 
 ## 다운로드 및 사용
 
@@ -68,7 +68,7 @@
 
 ## 개발·검증 현황
 
-**Historical results below (Stage 20/P2):** these are preserved as past QA evidence, not current Release or latest local test numbers. The local `docs/qa` and handoff records document subsequent Stage 40 work.
+**Historical results below (Stage 20/P2):** these are preserved as past QA evidence, not current Release or latest local test numbers. The handoff records document subsequent work; historical local QA evidence files have been removed.
 
 | 기준 | 상태 |
 | --- | --- |
@@ -88,9 +88,9 @@
 | 토렌트 목록 조회 상태 표시 | **실제 메타데이터 조회 요청이 있을 때만** 진행 중 표시; 준비 완료·오류·`Esc`·취소 뒤 하단 상태 표시줄에 이전 진행 중 문구가 남지 않음 |
 | 미보유 업데이트 일괄 대조·병합 | 전용 탭에서 타이틀 ID·실제 토렌트 파일 버전 검증, 아이콘/목록 표시, 선택 일괄 다운로드 큐, CNMT 검증 후 NSRP 네이티브 병합·**원본 형식(NSP/NSZ/XCI/XCZ) 출력**, 실패 시 원본 보존. 재시작 작업 복원·검증 완료 파일 병합 재시도 추가. 압축 병합의 실제 게임 E2E 검증은 남음 |
 | NSRP 네이티브 엔진 단독 검수 | **100 PASS / 2 ignored / 0 FAIL** — HFS0/PFS0·BKTR·NCZ/XCZ 스트리밍 왕복·출력 원자성 등 벤더 모듈 테스트 통과 |
-| Public GitHub Release (checked 2026-11-23) | **r23 (`1a10531`)**. Not the same as the newer Stage 40 developer build. |
+| 이전 확정 공개 릴리스 | **Build 29 (`bd70e6f`)**, 2026-11-29. 최신 배포는 Releases에서 확인 |
 
-**Historical note:** The Stage 20 and early P2 rows above are archived verification history. Latest public release is r23; newer locally validated source is tracked in the local QA/handoff. The public release ZIP is not automatically rebuilt when `main` changes.
+**검증 이력:** 위 초기 Stage 기록은 과거 결과입니다. 최신 NSRP 통합 및 실제 앱 검증 결과는 후속 커밋과 릴리스에 기록합니다. 소스 변경만으로 공개 ZIP이 자동 게시되지 않습니다.
 
 남은 검증 과제는 **실제 GUI 마우스·키보드 조작**, 외부 네트워크 장애·물리적 디스크 부족·기기 분리, 대용량 NCZ의 동일 조건 릴리스 성능 비교, 전체 라이브러리 스캔 성능의 반복 측정 및 XCI/XCZ 특수 형식 호환성 확대입니다. localhost 격리 복구 테스트를 실제 인터넷 연결 품질 보증으로 해석하거나 검증하지 않은 성능 향상률을 보장하지 않습니다.
 
@@ -141,29 +141,29 @@ NSL/
 
 빌드 결과물과 개인 설정·DB·키·게임 파일 등은 Git으로 배포하지 않습니다.
 
-스토어는 `src/app/store.rs`, 다운로드는 `src/app/downloads.rs`, 전체 화면 흐름은 `src/app/frame.rs`에서 관리합니다. 앱 내부 10개 모듈의 상세한 역할과 의존성 원칙은 [앱 소스 구조](docs/architecture/NSL_APP_MODULES.md), 모듈화 시점의 검증 범위는 [P2 검수 기록](docs/qa/QA_MODULARIZATION_P2_2026-11-20.md)에 정리되어 있습니다.
+스토어는 `src/app/store.rs`, 다운로드는 `src/app/downloads.rs`, 전체 화면 흐름은 `src/app/frame.rs`에서 관리합니다. 앱 내부 10개 모듈의 상세한 역할과 의존성 원칙은 [앱 소스 구조](docs/architecture/NSL_APP_MODULES.md), 모듈화 시점의 검증 범위는 P2 검수 기록에 정리되어 있습니다.
 
 롬 컨테이너 읽기 흐름, NSRP 참고 범위 및 엄격 검증/라이브러리 메타데이터 복구 정책은 [롬 컨테이너 파서 구조](docs/architecture/NSL_ROM_CONTAINER_INDEX.md)에 정리했습니다. 원본 NSRP 코드는 MIT 라이선스이며, 해당 저작권 고지는 `licenses/nsrp-MIT.txt`와 신규 배포 ZIP에 포함됩니다.
 
-별도 빌드 없이 실행한 확장 검수의 범위와 한계는 [롬 파서 읽기 전용 검수 기록](docs/qa/QA_NSL_ROM_READONLY_VALIDATION_2026-11-20.md)에 정리했습니다. 실파일 검증을 강제하려면 `python -B scripts/qa-rom-index-readonly.py --require-corpus --mutations 2000`을 사용하세요.
+별도 빌드 없이 실행한 확장 검수의 범위와 한계는 롬 파서 읽기 전용 검수 기록에 정리했습니다. 실파일 검증을 강제하려면 `python -B scripts/qa-rom-index-readonly.py --require-corpus --mutations 2000`을 사용하세요.
 
-NSZ/XCZ **변환 입력 안전성**은 [변환용 인덱스 QA 기록](docs/qa/QA_NATIVE_PACKAGE_INPUT_SAFETY_2026-11-20.md)에서 따로 다룹니다. 입력 헤더 검증만 하려면 `python -B scripts/qa-native-package-index-readonly.py --require-corpus --mutations 2000`을 사용하세요. 이 검사는 실제 변환이나 원본 게임 데이터 변경을 수행하지 않습니다.
+NSZ/XCZ **변환 입력 안전성**은 변환용 인덱스 QA 기록에서 따로 다룹니다. 입력 헤더 검증만 하려면 `python -B scripts/qa-native-package-index-readonly.py --require-corpus --mutations 2000`을 사용하세요. 이 검사는 실제 변환이나 원본 게임 데이터 변경을 수행하지 않습니다.
 
-NCZ 16KiB 헤더 겹침·다중 섹션·평문 후반부 호환성의 세부 검증은 [NCZ 레이아웃 QA](docs/qa/QA_NCZ_LAYOUT_COMPATIBILITY_2026-11-20.md)에 정리했습니다. 실제 NCZ 헤더까지 확인하려면 위 명령에 `--inspect-ncz-headers`를 추가하세요. **이는 압축 해제 성공률 또는 Rust 실행 검수 결과를 뜻하지 않습니다.**
+NCZ 16KiB 헤더 겹침·다중 섹션·평문 후반부 호환성의 세부 검증은 NCZ 레이아웃 QA에 정리했습니다. 실제 NCZ 헤더까지 확인하려면 위 명령에 `--inspect-ncz-headers`를 추가하세요. **이는 압축 해제 성공률 또는 Rust 실행 검수 결과를 뜻하지 않습니다.**
 
-이후 최신 Rust 소스의 로컬 빌드·Clippy·실제 4GB 이상 NSZ/XCZ 복원(전체 출력 SHA-256)·별도 환경 GUI 실행 검증은 [대용량 롬 및 로컬 빌드 QA](docs/qa/QA_NSL_LOCAL_LARGE_RESTORE_GUI_2026-11-20.md)에 정리했습니다. 검증용 출력은 임시 파일로 생성하고 사용자의 게임 파일과 DB는 수정하지 않습니다.
+이후 최신 Rust 소스의 로컬 빌드·Clippy·실제 4GB 이상 NSZ/XCZ 복원(전체 출력 SHA-256)·별도 환경 GUI 실행 검증은 대용량 롬 및 로컬 빌드 QA에 정리했습니다. 검증용 출력은 임시 파일로 생성하고 사용자의 게임 파일과 DB는 수정하지 않습니다.
 
-실제 E:\NSW 전체 라이브러리·증분 캐시, localhost 토렌트 재개, 타이틀 DB 및 격리된 공식 릴리스 업데이트 검증은 [스캔·다운로드 회귀 QA](docs/qa/QA_NSL_SCAN_TORRENT_INCREMENTAL_2026-11-20.md)에 정리했습니다. 같은 크기의 파일이 1초 안에 수정될 때에도 변경된 타이틀 메타데이터를 다시 분석하도록 수정했습니다.
+실제 E:\NSW 전체 라이브러리·증분 캐시, localhost 토렌트 재개, 타이틀 DB 및 격리된 공식 릴리스 업데이트 검증은 스캔·다운로드 회귀 QA에 정리했습니다. 같은 크기의 파일이 1초 안에 수정될 때에도 변경된 타이틀 메타데이터를 다시 분석하도록 수정했습니다.
 
-16MiB localhost 시더 중단·복구, NCZ 디스크 공간 부족 모의 오류 6건, Win32 창 크기 3종 실제 조작 검사와 안전 범위는 [장애 복구·Windows GUI QA](docs/qa/QA_NSL_OUTAGE_DISK_FULL_NATIVE_GUI_2026-11-20.md)에 정리했습니다. 현재 배포 전 소스는 로컬에서 직접 빌드해야 하며, GUI 격리 검수는 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/qa-native-gui-window.ps1 -ExpectedCommit <커밋>` 명령으로 반복할 수 있습니다.
+16MiB localhost 시더 중단·복구, NCZ 디스크 공간 부족 모의 오류 6건, Win32 창 크기 3종 실제 조작 검사와 안전 범위는 장애 복구·Windows GUI QA에 정리했습니다. 현재 배포 전 소스는 로컬에서 직접 빌드해야 하며, GUI 격리 검수는 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/qa-native-gui-window.ps1 -ExpectedCommit <커밋>` 명령으로 반복할 수 있습니다.
 
-**Esc 키 동작:** 열린 팝업(다운로드 선택·삭제 확인·DB/폴더/캐시 정리·업데이트·정보 등) 중 가장 위의 창부터 닫고, 팝업이 없으면 설정을 닫습니다. 그다음 로그 패널만 남았다면 Esc로 로그 패널을 닫습니다. **열린 창이 하나도 없을 때만** 현재 검색어를 초기화합니다. 자세한 17종 팝업/메뉴/중첩 상태 회귀 검증은 [Esc 닫기 QA](docs/qa/QA_NSL_ESCAPE_DIALOGS_2026-11-20.md)를 참고하세요.
+**Esc 키 동작:** 열린 팝업(다운로드 선택·삭제 확인·DB/폴더/캐시 정리·업데이트·정보 등) 중 가장 위의 창부터 닫고, 팝업이 없으면 설정을 닫습니다. 그다음 로그 패널만 남았다면 Esc로 로그 패널을 닫습니다. **열린 창이 하나도 없을 때만** 현재 검색어를 초기화합니다. 자세한 17종 팝업/메뉴/중첩 상태 회귀 검증은 Esc 닫기 QA를 참고하세요.
 
-**스토어·다운로드 키보드:** ↑/↓/←/→ 방향키로 항목을 이동하고, PageUp/PageDown 및 Home/End로 빠르게 이동합니다. 스토어 Enter는 선택 게임의 다운로드 파일 선택창을, 다운로드 Enter는 선택 작업의 일시정지/재개를 실행합니다. 검색창 입력 중이나 팝업이 열려 있으면 목록 단축키가 개입하지 않습니다. 스토어는 일반 라이브러리의 페이징 설정이 꺼져 있어도 **설정 > 페이징 > 타이틀 개수**를 기준으로 항상 페이지를 표시합니다. 다운로드는 기존 100개 단위입니다. 활성화된 모든 탭에는 현재 테마의 선택 강조색(기본 GitHub Dark: 파란색 `#1F6FEB`)으로 상단 2px 표시선이 나타납니다. [키보드·스토어 페이징·탭 강조 QA](docs/qa/QA_NSL_MANAGEMENT_KEYBOARD_PAGING_ACCENT_2026-11-20.md).
+**스토어·다운로드 키보드:** ↑/↓/←/→ 방향키로 항목을 이동하고, PageUp/PageDown 및 Home/End로 빠르게 이동합니다. 스토어 Enter는 선택 게임의 다운로드 파일 선택창을, 다운로드 Enter는 선택 작업의 일시정지/재개를 실행합니다. 검색창 입력 중이나 팝업이 열려 있으면 목록 단축키가 개입하지 않습니다. 스토어는 일반 라이브러리의 페이징 설정이 꺼져 있어도 **설정 > 페이징 > 타이틀 개수**를 기준으로 항상 페이지를 표시합니다. 다운로드는 기존 100개 단위입니다. 활성화된 모든 탭에는 현재 테마의 선택 강조색(기본 GitHub Dark: 파란색 `#1F6FEB`)으로 상단 2px 표시선이 나타납니다. 키보드·스토어 페이징·탭 강조 QA.
 
-**토렌트 파일 목록 조회 상태:** 스토어에서 마그넷 파일 목록을 확인하는 동안에만 하단 상태 표시줄에 진행 중임을 보여주며, 준비 완료·오류·취소·`Esc`에서는 즉시 종료 결과로 변경합니다. 기존에는 화면을 닫아도 `토렌트 파일 목록 확인 중…`이 남는 문제가 있었습니다. [상태 표시줄 회귀 QA](docs/qa/QA_NSL_TORRENT_PREVIEW_STATUS_BAR_2026-11-20.md).
+**토렌트 파일 목록 조회 상태:** 스토어에서 마그넷 파일 목록을 확인하는 동안에만 하단 상태 표시줄에 진행 중임을 보여주며, 준비 완료·오류·취소·`Esc`에서는 즉시 종료 결과로 변경합니다. 기존에는 화면을 닫아도 `토렌트 파일 목록 확인 중…`이 남는 문제가 있었습니다. 상태 표시줄 회귀 QA.
 
-**미보유 업데이트 일괄 처리 (2차):** `미보유 업데이트` 탭의 `카탈로그 전체 대조`에서 실제 토렌트 파일의 업데이트 ID 및 버전을 확인합니다. 확인된 게임에는 선택 강조색의 ↑ 표시를 하고, 상세에서 선택한 항목만 다운로드 큐에 등록합니다. 다운로드 완료 시 실제 CNMT를 확인한 뒤 **NSRP의 네이티브 병합·NSZ/XCZ 재압축 엔진**을 통해 원본 파일의 NSP/NSZ/XCI/XCZ 형식으로 새 파일을 만듭니다. 중복 버전·잘못된 키·출력 오류 시 결과물을 공개하지 않으며 원본·다운로드 파일을 보존합니다. 일괄 작업 기록(`batch-updates.json`)을 복원하고, 다운로드 복구 후 작업 키를 다시 연결합니다. 대용량 병합은 **동시 1개**로 제한됩니다. **실제 게임·에뮬레이터·스위치 기기에서의 병합 파일 검증은 별도 필요**합니다. [1차 카탈로그 QA](docs/qa/QA_NSL_MISSING_UPDATES_BATCH_2026-11-20.md) · [2차 병합·재압축·복원 QA](docs/qa/QA_NSL_NATIVE_MERGE_RESTORE_2026-11-20.md).
+**미보유 업데이트 일괄 처리 (2차):** `미보유 업데이트` 탭의 `카탈로그 전체 대조`에서 실제 토렌트 파일의 업데이트 ID 및 버전을 확인합니다. 확인된 게임에는 선택 강조색의 ↑ 표시를 하고, 상세에서 선택한 항목만 다운로드 큐에 등록합니다. 다운로드 완료 시 실제 CNMT를 확인한 뒤 **NSRP의 네이티브 병합·NSZ/XCZ 재압축 엔진**을 통해 원본 파일의 NSP/NSZ/XCI/XCZ 형식으로 새 파일을 만듭니다. 중복 버전·잘못된 키·출력 오류 시 결과물을 공개하지 않으며 원본·다운로드 파일을 보존합니다. 일괄 작업 기록(`batch-updates.json`)을 복원하고, 다운로드 복구 후 작업 키를 다시 연결합니다. 대용량 병합은 **동시 1개**로 제한됩니다. **실제 게임·에뮬레이터·스위치 기기에서의 병합 파일 검증은 별도 필요**합니다. 1차 카탈로그 QA · 2차 병합·재압축·복원 QA.
 
 ## GitHub Actions 빌드 및 릴리스
 

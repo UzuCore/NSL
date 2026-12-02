@@ -1,9 +1,14 @@
-use crate::{crypto::aes_ecb_decrypt_block, formats::pfs0::Pfs0Index};
+use crate::{
+    atomic_file::{self, SourceStamp, write_atomic},
+    formats::pfs0::Pfs0Index,
+};
 use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
+    io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -49,71 +54,51 @@ impl KeySet {
     }
 
     pub fn add_ticket_keys_from_nsp(&mut self, path: &Path) -> Result<usize> {
-        let index = Pfs0Index::parse(path)?;
-        let mut count = 0usize;
-        for entry in &index.entries {
-            if !entry.name.to_ascii_lowercase().ends_with(".tik") || entry.size > 1024 * 1024 {
-                continue;
-            }
-            count += 1;
-            let data = index.read_entry(path, entry)?;
-            self.add_ticket_data(&entry.name, &data);
-        }
+        let file = crate::atomic_file::open_stable_input(path)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+        let mut reader = BufReader::new(file);
+        let index = Pfs0Index::parse_reader(&mut reader, 0, stamp.length)?;
+        let count = self.add_ticket_keys_from_index(&mut reader, &index, None)?;
+        crate::atomic_file::check_stable_input(path, reader.get_ref(), &stamp)?;
         Ok(count)
     }
 
-    /// During package processing, correct an already-decrypted title.keys
-    /// entry with the matching encrypted value from an embedded NSP ticket.
-    /// Only the in-memory KeySet changes; no keys file is ever rewritten.
-    /// Unrelated, unverified conflicts are left unchanged.
-    pub fn reconcile_ticket_keys_from_nsp(&mut self, path: &Path) -> Result<(usize, usize)> {
-        let index = Pfs0Index::parse(path)?;
-        let mut tickets = 0usize;
-        let mut corrected = 0usize;
+    /// Read tickets using the already validated package index and stable
+    /// handle. Only the fixed title-key prefix is needed by add_ticket_data;
+    /// do not reread the index or allocate a whole ticket for each entry.
+    pub(crate) fn add_ticket_keys_from_index<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        index: &Pfs0Index,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        let mut count = 0usize;
+        let mut prefix = [0u8; 0x190];
         for entry in &index.entries {
-            if !entry.name.to_ascii_lowercase().ends_with(".tik") || entry.size > 1024 * 1024 {
+            anyhow::ensure!(
+                !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+                "operation cancelled"
+            );
+            if !crate::formats::name::ends_with_ascii_case(&entry.name, ".tik")
+                || entry.size > 1024 * 1024
+            {
                 continue;
             }
-            let stem = entry
-                .name
-                .rsplit_once('.')
-                .map(|p| p.0)
-                .unwrap_or(&entry.name);
-            if stem.len() != 32 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            let data = index.read_entry(path, entry)?;
-            if data.len() < 0x190 {
-                continue;
-            }
-            let ticket_key = &data[0x180..0x190];
-            if ticket_key.iter().all(|&byte| byte == 0) {
-                continue;
-            }
-            tickets += 1;
-            let rights_id: [u8; 16] = hex::decode(stem)?.try_into().expect("32 hex digits");
-            let existing = self.title_key(&rights_id).map(|bytes| bytes.to_vec());
-            match existing {
-                Some(existing) if existing != ticket_key => {
-                    let is_decrypted_ticket = self.prod.iter().any(|(name, kek)| {
-                        name.starts_with("titlekek_")
-                            && kek.len() == 16
-                            && aes_ecb_decrypt_block(ticket_key, kek)
-                                .is_ok_and(|plain| plain.as_slice() == existing)
-                    });
-                    if is_decrypted_ticket {
-                        self.title
-                            .insert(stem.to_ascii_uppercase(), ticket_key.to_vec());
-                        corrected += 1;
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    self.add_ticket_data(&entry.name, &data);
-                }
-            }
+            count += 1;
+            let size = entry.size.min(prefix.len() as u64) as usize;
+            let offset = index
+                .data_start
+                .checked_add(entry.offset)
+                .context("Ticket offset overflow")?;
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(&mut prefix[..size])?;
+            anyhow::ensure!(
+                !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+                "operation cancelled"
+            );
+            self.add_ticket_data(&entry.name, &prefix[..size]);
         }
-        Ok((tickets, corrected))
+        Ok(count)
     }
 
     pub fn add_ticket_data(&mut self, name: &str, data: &[u8]) -> bool {
@@ -229,7 +214,7 @@ pub fn sanitize_title_keys_file(path: &Path) -> Result<usize> {
         output.push_str(&format!("{} = {}\n", name.to_ascii_uppercase(), canonical));
     }
     if changed > 0 {
-        fs::write(path, output)
+        write_atomic(path, output.as_bytes())
             .with_context(|| format!("title.keys 정리 실패: {}", path.display()))?;
     }
     Ok(changed)
@@ -239,10 +224,21 @@ pub fn sanitize_title_keys_file(path: &Path) -> Result<usize> {
 /// Python판 압축 경로처럼 full rights-id, 16자리 title-id alias,
 /// title-id + 16 zero alias를 함께 기록한다.
 pub fn merge_ticket_keys_from_nsp_file(nsp: &Path, title_keys_path: &Path) -> Result<usize> {
+    // Parse and read every ticket from the same stable source. The title
+    // database must never alias the source archive, even via a hard link.
+    atomic_file::ensure_distinct_output([nsp], title_keys_path)?;
+    let file = atomic_file::open_stable_input(nsp)?;
+    let stamp = SourceStamp::capture(&file)?;
+    let mut reader = BufReader::new(file);
+    let index = Pfs0Index::parse_reader(&mut reader, 0, stamp.length)?;
     let _ = sanitize_title_keys_file(title_keys_path)?;
-    let index = Pfs0Index::parse(nsp)?;
     let mut existing = if title_keys_path.is_file() {
-        parse_key_file(title_keys_path, true).unwrap_or_default()
+        parse_key_file(title_keys_path, true).with_context(|| {
+            format!(
+                "기존 title.keys를 해석하지 못해 자동 병합을 중단합니다: {}",
+                title_keys_path.display()
+            )
+        })?
     } else {
         HashMap::new()
     };
@@ -259,11 +255,18 @@ pub fn merge_ticket_keys_from_nsp_file(nsp: &Path, title_keys_path: &Path) -> Re
         if stem.len() != 32 || !stem.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             continue;
         }
-        let data = index.read_entry(nsp, entry)?;
-        if data.len() < 0x190 {
+        if entry.size < 0x190 {
             continue;
         }
-        let title_key = data[0x180..0x190].to_vec();
+        let offset = index
+            .data_start
+            .checked_add(entry.offset)
+            .and_then(|start| start.checked_add(0x180))
+            .context("Ticket key offset overflow")?;
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut key = [0u8; 16];
+        reader.read_exact(&mut key)?;
+        let title_key = key.to_vec();
         if title_key.iter().all(|&byte| byte == 0) {
             continue;
         }
@@ -280,6 +283,7 @@ pub fn merge_ticket_keys_from_nsp_file(nsp: &Path, title_keys_path: &Path) -> Re
             .entry(format!("{tid}0000000000000000"))
             .or_insert(title_key);
     }
+    atomic_file::check_stable_input(nsp, reader.get_ref(), &stamp)?;
     if new_ticket_count == 0 {
         return Ok(0);
     }
@@ -293,8 +297,11 @@ pub fn merge_ticket_keys_from_nsp_file(nsp: &Path, title_keys_path: &Path) -> Re
             text.push_str(&format!("{key_id} = {}\n", hex::encode_upper(key)));
         }
     }
-    fs::write(title_keys_path, text)
-        .with_context(|| format!("title.keys 저장 실패: {}", title_keys_path.display()))?;
+    atomic_file::write_atomic_checked(title_keys_path, text.as_bytes(), || {
+        atomic_file::check_stable_input(nsp, reader.get_ref(), &stamp)?;
+        atomic_file::ensure_distinct_output([nsp], title_keys_path)
+    })
+    .with_context(|| format!("title.keys 저장 실패: {}", title_keys_path.display()))?;
     Ok(new_ticket_count)
 }
 
@@ -302,44 +309,6 @@ pub fn merge_ticket_keys_from_nsp_file(nsp: &Path, title_keys_path: &Path) -> Re
 mod tests {
     use super::*;
     use crate::formats::pfs0::build_from_paths;
-
-    #[test]
-    fn ticket_overrides_decrypted_local_representation_in_memory_only() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let rights_id = "01004F90239BA8000000000000000012";
-        let ticket = temp.path().join("sample.tik");
-        let encrypted_key = [0x5A; 16];
-        let kek = [0xA5; 16];
-        let decrypted_key = aes_ecb_decrypt_block(&encrypted_key, &kek)?;
-        let mut data = vec![0u8; 0x200];
-        data[0x180..0x190].copy_from_slice(&encrypted_key);
-        fs::write(&ticket, data)?;
-        let nsp = temp.path().join("source.nsp");
-        build_from_paths(&[(format!("{rights_id}.tik"), ticket)], &nsp)?;
-        let prod = temp.path().join("prod.keys");
-        let title = temp.path().join("title.keys");
-        fs::write(&prod, format!("titlekek_12 = {}\n", hex::encode(kek)))?;
-        fs::write(
-            &title,
-            format!("{rights_id} = {}\n", hex::encode(decrypted_key)),
-        )?;
-        let prod_before = fs::read(&prod)?;
-        let title_before = fs::read(&title)?;
-        let mut keys = KeySet::load_with_local_title_keys(&prod)?;
-        assert_eq!(
-            keys.title_key(&hex::decode(rights_id)?.try_into().unwrap()),
-            Some(decrypted_key.as_slice())
-        );
-        assert_eq!(keys.reconcile_ticket_keys_from_nsp(&nsp)?, (1, 1));
-        assert_eq!(
-            keys.title_key(&hex::decode(rights_id)?.try_into().unwrap()),
-            Some(encrypted_key.as_slice())
-        );
-        assert_eq!(fs::read(&prod)?, prod_before);
-        assert_eq!(fs::read(&title)?, title_before);
-        assert_eq!(keys.reconcile_ticket_keys_from_nsp(&nsp)?, (1, 0));
-        Ok(())
-    }
 
     #[test]
     fn persists_ticket_key_aliases() -> Result<()> {
@@ -363,6 +332,91 @@ mod tests {
             Some(&[0xA5; 16][..])
         );
         assert_eq!(merge_ticket_keys_from_nsp_file(&nsp, &database)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stage10503_persistent_ticket_import_rejects_alias_and_preserves_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ticket = dir.path().join("ticket.bin");
+        let mut bytes = vec![0u8; 1024 * 1024];
+        bytes[0x180..0x190].fill(0x6a);
+        fs::write(&ticket, &bytes)?;
+        let source = dir.path().join("source.nsp");
+        let rights = "01001234567890000000000000000001";
+        build_from_paths(&[(format!("{rights}.tik"), ticket)], &source)?;
+        let previous = fs::read(&source)?;
+        assert!(merge_ticket_keys_from_nsp_file(&source, &source).is_err());
+        let alias = dir.path().join("alias.keys");
+        fs::hard_link(&source, &alias)?;
+        assert!(merge_ticket_keys_from_nsp_file(&source, &alias).is_err());
+        assert_eq!(fs::read(&alias)?, previous);
+        let database = dir.path().join("title.keys");
+        let invalid = dir.path().join("bad.nsp");
+        fs::write(&invalid, b"not a package")?;
+        fs::write(&database, b"invalid legacy text\n")?;
+        assert!(merge_ticket_keys_from_nsp_file(&invalid, &database).is_err());
+        assert_eq!(fs::read(&database)?, b"invalid legacy text\n");
+        assert_eq!(merge_ticket_keys_from_nsp_file(&source, &database)?, 1);
+        assert_eq!(
+            parse_key_file(&database, true)?
+                .get(rights)
+                .map(Vec::as_slice),
+            Some(&[0x6a; 16][..])
+        );
+        assert_eq!(merge_ticket_keys_from_nsp_file(&source, &database)?, 0);
+        assert_eq!(fs::read(&source)?, previous);
+        Ok(())
+    }
+
+    #[test]
+    fn stage6540_ticket_prefix_reader_preserves_counts_and_key_precedence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ticket = temp.path().join("ticket");
+        let short = temp.path().join("short");
+        let over = temp.path().join("over");
+        let mut data = vec![0u8; 1024 * 1024];
+        data[0x180..0x190].copy_from_slice(&[0xA5; 16]);
+        fs::write(&ticket, &data)?;
+        fs::write(&short, &data[..0x18f])?;
+        fs::write(&over, vec![0u8; 1024 * 1024 + 1])?;
+        let path = temp.path().join("test.nsp");
+        crate::formats::pfs0::build_from_paths(
+            &[
+                ("01000000000000000000000000000000.tik".into(), ticket),
+                ("02000000000000000000000000000000.TIK".into(), short),
+                ("03000000000000000000000000000000.tik".into(), over),
+            ],
+            &path,
+        )?;
+        let before = fs::read(&path)?;
+        let mut keys = KeySet::default();
+        keys.title
+            .insert("01000000000000000000000000000000".into(), vec![0x77; 16]);
+        assert_eq!(keys.add_ticket_keys_from_nsp(&path)?, 2);
+        assert_eq!(
+            keys.title
+                .get("01000000000000000000000000000000")
+                .map(Vec::as_slice),
+            Some(&[0x77; 16][..])
+        );
+        assert_eq!(
+            keys.title.get("0100000000000000").map(Vec::as_slice),
+            Some(&[0xA5; 16][..])
+        );
+        assert!(!keys.title.contains_key("0200000000000000"));
+        assert!(!keys.title.contains_key("0300000000000000"));
+        let mut reader = std::io::Cursor::new(&before);
+        let index = Pfs0Index::parse_reader(&mut reader, 0, before.len() as u64)?;
+        let cancel = AtomicBool::new(true);
+        let mut canceled = KeySet::default();
+        assert!(
+            canceled
+                .add_ticket_keys_from_index(&mut reader, &index, Some(&cancel))
+                .is_err()
+        );
+        assert!(canceled.title.is_empty());
+        assert_eq!(fs::read(path)?, before);
         Ok(())
     }
 

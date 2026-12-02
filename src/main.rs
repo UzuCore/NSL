@@ -11,6 +11,9 @@ mod instance;
 mod library;
 mod media;
 mod native_nca;
+// Retain the old decoder as an independent regression oracle, not a second
+// production conversion path.
+#[cfg(test)]
 mod native_package;
 mod ncz;
 mod progress;

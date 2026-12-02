@@ -387,20 +387,17 @@ fn preflight_input_cnmts(
     let workspace = tempfile::Builder::new()
         .prefix("nsl-cnmt-preflight-")
         .tempdir()?;
-    let disabled_tool = workspace.path().join("_nsl_external_tool_disabled.exe");
-    let (_, original_cnmts, _) = cnmt::discover_game_metadata(
+    let (_, original_cnmts, _) = cnmt::discover_game_metadata_native(
         original,
         &workspace.path().join("original"),
-        &disabled_tool,
         &prod_keys,
         &control.cancelled,
     )
     .context("원본 CNMT를 읽을 수 없어 병합을 중단합니다")?;
     control.ensure_running()?;
-    let (_, patch_cnmts, _) = cnmt::discover_game_metadata(
+    let (_, patch_cnmts, _) = cnmt::discover_game_metadata_native(
         patch,
         &workspace.path().join("patch"),
-        &disabled_tool,
         &prod_keys,
         &control.cancelled,
     )
@@ -909,12 +906,10 @@ fn cumulative_merge_source_with_keys(
         .canonicalize()?;
     let original_path = original.canonicalize()?;
     let work = tempfile::tempdir()?;
-    let tool = work.path().join("_external_tool_disabled.exe");
     let original_stamp = input_stamp(original)?;
-    let (base_entries, base, _) = cnmt::discover_game_metadata(
+    let (base_entries, base, _) = cnmt::discover_game_metadata_native(
         original,
         &work.path().join("base"),
-        &tool,
         keys,
         &control.cancelled,
     )?;
@@ -936,10 +931,9 @@ fn cumulative_merge_source_with_keys(
             continue;
         }
         let stamp = input_stamp(path)?;
-        let (entries, metadata, _) = cnmt::discover_game_metadata(
+        let (entries, metadata, _) = cnmt::discover_game_metadata_native(
             path,
             &work.path().join(format!("prior-{index}")),
-            &tool,
             keys,
             &control.cancelled,
         )?;
@@ -991,7 +985,6 @@ fn compose_native_sources(
     sources: &[PathBuf],
     format: OutputKind,
     work: &Path,
-    disabled_tool: &Path,
     prod_keys: &Path,
     keys: &mut KeySet,
     control: &MergeControl,
@@ -1012,12 +1005,11 @@ fn compose_native_sources(
         // full-size NSP and do not decode the XCZ template a second time.
         let xci_output = work.join("merged.xci");
         control.measured_stage("XCI 콘텐츠 선택·병합");
-        merge::merge_packages_selected(
+        merge::merge_packages_selected_native(
             sources,
             work,
             true,
             work,
-            disabled_tool,
             prod_keys,
             keys,
             &options,
@@ -1040,12 +1032,11 @@ fn compose_native_sources(
         )
     } else {
         control.measured_stage("NSP 콘텐츠 선택·병합");
-        merge::merge_packages(
+        merge::merge_packages_native(
             sources,
             work,
             true,
             work,
-            disabled_tool,
             prod_keys,
             keys,
             &options,
@@ -1180,7 +1171,6 @@ fn merge_verified_package_target_controlled(
         .prefix(".nsl-merge-")
         .tempdir_in(parent)?;
     let _merge_work_lock = hold_merge_workspace_lock(work.path(), &destination)?;
-    let disabled_tool = work.path().join("_nsl_external_tool_disabled.exe");
     let cancelled = &control.cancelled;
     control.ensure_running()?;
     let optimized = if fast_candidate {
@@ -1193,7 +1183,6 @@ fn merge_verified_package_target_controlled(
                 version: wanted_version,
                 dlc_id,
                 work: work.path(),
-                disabled_tool: &disabled_tool,
                 prod_keys: &prod_keys,
                 control: Some(control),
                 preflight: Some((&prior, &incoming)),
@@ -1217,7 +1206,6 @@ fn merge_verified_package_target_controlled(
             &[original.to_path_buf(), patch.to_path_buf()],
             format,
             work.path(),
-            &disabled_tool,
             &prod_keys,
             &mut keys,
             control,
@@ -1232,10 +1220,9 @@ fn merge_verified_package_target_controlled(
     // as new as the requested version. Unsupported crypto/rights layouts
     // fail closed, never fall back to filename inference.
     control.stage("완성된 병합 파일 CNMT 검증");
-    let (entries, verified, _) = cnmt::discover_game_metadata(
+    let (entries, verified, _) = cnmt::discover_game_metadata_native(
         &produced,
         &work.path().join("verify"),
-        &disabled_tool,
         &prod_keys,
         cancelled,
     )
@@ -1362,11 +1349,9 @@ fn merge_or_recover_target_controlled(
         control.stage("기존 병합 결과 CNMT 재검증");
         let keys = scanner::prod_keys().context("병합 결과 검증을 위한 prod.keys 없음")?;
         let work = tempfile::tempdir()?;
-        let disabled_tool = work.path().join("_nsl_external_tool_disabled.exe");
-        let (entries, cnmts, _) = cnmt::discover_game_metadata(
+        let (entries, cnmts, _) = cnmt::discover_game_metadata_native(
             &destination,
             &work.path().join("verify"),
-            &disabled_tool,
             &keys,
             &control.cancelled,
         )?;

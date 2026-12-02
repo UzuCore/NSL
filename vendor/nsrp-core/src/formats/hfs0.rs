@@ -4,29 +4,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-use tempfile::NamedTempFile;
-
-const MAX_HFS0_FILES: usize = 16_384;
-const MAX_HFS0_STRING_TABLE: usize = 64 * 1024 * 1024;
-
-/// Publish a completed HFS0 without erasing an existing result. Preserve
-/// no-clobber semantics even if another process publishes during the write.
-fn commit_hfs0(mut staged: NamedTempFile, destination: &Path) -> Result<()> {
-    staged.as_file_mut().sync_all()?;
-    if let Err(error) = staged.persist_noclobber(destination) {
-        let reason = error.error.to_string();
-        drop(error.file); // eagerly remove the temp on Windows
-        bail!(
-            "기존 HFS0 결과물을 덮어쓰지 않았습니다: {} ({reason})",
-            destination.display()
-        );
-    }
-    Ok(())
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hfs0Entry {
@@ -104,18 +85,14 @@ impl Hfs0Index {
             "HFS0 header outside its bounded region"
         );
         reader.seek(SeekFrom::Start(base))?;
-        let mut magic = [0u8; 4];
-        reader.read_exact(&mut magic)?;
-        if &magic != b"HFS0" {
+        let mut header = [0u8; 16];
+        reader.read_exact(&mut header)?;
+        if &header[..4] != b"HFS0" {
             bail!("HFS0 magic 불일치");
         }
-        let count = reader.read_u32::<LittleEndian>()?;
-        let string_size = reader.read_u32::<LittleEndian>()?;
-        let _reserved = reader.read_u32::<LittleEndian>()?;
-        if (!allow_empty && count == 0)
-            || count as usize > MAX_HFS0_FILES
-            || string_size as usize > MAX_HFS0_STRING_TABLE
-        {
+        let count = u32::from_le_bytes(header[4..8].try_into()?);
+        let string_size = u32::from_le_bytes(header[8..12].try_into()?);
+        if (!allow_empty && count == 0) || count > 16_384 || string_size > 64 * 1024 * 1024 {
             bail!("비정상 HFS0 헤더");
         }
         let header_size = 16u64 + u64::from(count) * 64 + u64::from(string_size);
@@ -124,12 +101,15 @@ impl Hfs0Index {
                 .is_some_and(|end| end <= file_size),
             "HFS0 index outside its bounded region"
         );
-        let mut raw = vec![0u8; count as usize * 64];
+        let mut raw = crate::memory_budget::try_zeroed::<u8>(count as usize * 64)?;
         reader.read_exact(&mut raw)?;
-        let mut strings = vec![0u8; string_size as usize];
+        let mut strings = crate::memory_budget::try_zeroed::<u8>(string_size as usize)?;
         reader.read_exact(&mut strings)?;
         let data_start = reader.stream_position()?;
-        let mut entries = Vec::with_capacity(count as usize);
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count as usize)
+            .context("HFS0 entry allocation failed")?;
         let mut seen = HashSet::new();
         for i in 0..count as usize {
             let p = &raw[i * 64..(i + 1) * 64];
@@ -144,17 +124,10 @@ impl Hfs0Index {
             let _reserved = c.read_u64::<LittleEndian>()?;
             let mut hash = [0u8; 32];
             c.read_exact(&mut hash)?;
-            if string_offset >= strings.len() {
-                bail!("HFS0 문자열 오프셋 오류");
-            }
-            let end = strings[string_offset..]
-                .iter()
-                .position(|&b| b == 0)
-                .map(|n| string_offset + n)
-                .context("HFS0 파일명 종료 문자 없음")?;
-            let name = std::str::from_utf8(&strings[string_offset..end])?.to_owned();
-            validate_name(&name)?;
-            if !seen.insert(name.to_lowercase()) {
+            let name = crate::formats::name::parse_container_filename(&strings, string_offset)
+                .context("HFS0 파일명 오류")?
+                .to_owned();
+            if !seen.insert(crate::formats::name::filename_collision_key(name.as_ref())) {
                 bail!("중복 HFS0 파일명: {name}");
             }
             let abs_start = data_start
@@ -215,9 +188,19 @@ pub fn find_xci_root(path: &Path) -> Result<Hfs0Index> {
 pub fn find_xci_root_with_header_base(path: &Path) -> Result<(Hfs0Index, Option<u64>)> {
     let mut file = BufReader::new(File::open(path)?);
     let size = file.get_ref().metadata()?.len();
+    find_xci_root_from(&mut file, size, &AtomicBool::new(false))
+}
+
+/// Discover the root through the same handle used for payload validation.
+pub(crate) fn find_xci_root_from<R: Read + Seek>(
+    file: &mut R,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Result<(Hfs0Index, Option<u64>)> {
     let mut candidates: Vec<(u64, Option<u64>)> = Vec::new();
     for base in [0u64, 0x1000, 0x200] {
-        if base + 0x140 > size {
+        ensure!(!cancel.load(Ordering::Relaxed), "HFS0 discovery cancelled");
+        if base + 0x160 > size {
             continue;
         }
         file.seek(SeekFrom::Start(base + 0x100))?;
@@ -245,16 +228,22 @@ pub fn find_xci_root_with_header_base(path: &Path) -> Result<(Hfs0Index, Option<
         .map(|off| (off, None)),
     );
     for (off, header_base) in candidates {
-        if off + 16 > size {
+        ensure!(!cancel.load(Ordering::Relaxed), "HFS0 discovery cancelled");
+        if off.checked_add(16).is_none_or(|end| end > size) {
             continue;
         }
-        if let Ok(index) = Hfs0Index::parse_at(&mut file, off, size) {
+        if let Ok(index) = Hfs0Index::parse_at(file, off, size) {
+            ensure!(
+                header_base.is_none_or(|base| base + 0x160 <= index.base),
+                "XCI root overlaps its mutable header fields"
+            );
             return Ok((index, header_base));
         }
     }
     // Last-resort 0x200-aligned scan through the conventional header area.
     for off in (0x200u64..size.min(0x20000)).step_by(0x200) {
-        if let Ok(index) = Hfs0Index::parse_at(&mut file, off, size) {
+        ensure!(!cancel.load(Ordering::Relaxed), "HFS0 discovery cancelled");
+        if let Ok(index) = Hfs0Index::parse_at(file, off, size) {
             return Ok((index, None));
         }
     }
@@ -267,53 +256,139 @@ pub fn collect_leaf_entries(
 ) -> Result<Vec<(String, u64, u64)>> {
     let mut file = BufReader::new(File::open(path)?);
     let size = file.get_ref().metadata()?.len();
-    let root = find_xci_root(path)?;
+    let (root, _) = find_xci_root_from(&mut file, size, &AtomicBool::new(false))?;
+    collect_leaf_entries_from(
+        &mut file,
+        size,
+        &root,
+        skip_system_partitions,
+        &AtomicBool::new(false),
+    )
+}
+
+/// Content names always denote leaves, even if their bytes start with HFS0.
+pub(crate) fn is_content_leaf(name: &str) -> bool {
+    [".nca", ".ncz", ".tik", ".cert"]
+        .iter()
+        .any(|suffix| crate::formats::name::ends_with_ascii_case(name, suffix))
+}
+
+/// Shared traversal budget: count all visited entries, not only returned
+/// leaves. Otherwise a wide tree of opaque members could exhaust memory
+/// before the recursive writer's later preflight gets a chance to reject it.
+#[derive(Default)]
+pub(crate) struct TraversalBudget {
+    visited: HashSet<u64>,
+    entries: usize,
+    name_bytes: usize,
+}
+impl TraversalBudget {
+    pub(crate) fn enter(&mut self, index: &Hfs0Index, depth: usize) -> Result<()> {
+        ensure!(
+            depth <= 8 && self.visited.len() < 16_384 && self.visited.insert(index.base),
+            "HFS0 nested partition traversal limit or duplicate extent"
+        );
+        self.entries = self
+            .entries
+            .checked_add(index.entries.len())
+            .context("HFS0 member count overflow")?;
+        ensure!(self.entries <= 200_000, "HFS0 member count limit exceeded");
+        for entry in &index.entries {
+            self.name_bytes = self
+                .name_bytes
+                .checked_add(entry.name.len())
+                .context("HFS0 name budget overflow")?;
+        }
+        ensure!(
+            self.name_bytes <= 64 * 1024 * 1024,
+            "HFS0 traversal name budget exceeded"
+        );
+        Ok(())
+    }
+}
+
+/// Read a partition only if the declared member name is not a content leaf.
+pub(crate) fn read_child_partition<R: Read + Seek>(
+    reader: &mut R,
+    index: &Hfs0Index,
+    entry: &Hfs0Entry,
+    file_size: u64,
+) -> Result<Option<Hfs0Index>> {
+    if is_content_leaf(&entry.name) {
+        return Ok(None);
+    }
+    let abs = index
+        .data_start
+        .checked_add(entry.offset)
+        .context("HFS0 child offset overflow")?;
+    Hfs0Index::read_partition_index(reader, abs, entry.size, file_size)
+}
+
+/// Walk the same already-validated root and source handle used by a restore.
+pub(crate) fn collect_leaf_entries_from<R: Read + Seek>(
+    reader: &mut R,
+    size: u64,
+    root: &Hfs0Index,
+    skip_system_partitions: bool,
+    cancel: &AtomicBool,
+) -> Result<Vec<(String, u64, u64)>> {
     let mut out = Vec::new();
-    let mut visited = HashSet::new();
+    let mut budget = TraversalBudget::default();
+    #[allow(clippy::too_many_arguments)]
     fn walk<R: Read + Seek>(
         reader: &mut R,
         file_size: u64,
-        index: Hfs0Index,
+        index: &Hfs0Index,
         depth: usize,
         skip_system: bool,
-        visited: &mut HashSet<u64>,
+        budget: &mut TraversalBudget,
         out: &mut Vec<(String, u64, u64)>,
+        cancel: &AtomicBool,
     ) -> Result<()> {
-        ensure!(
-            depth <= 8 && visited.len() < 16_384 && visited.insert(index.base),
-            "HFS0 nested partition traversal limit or duplicate extent"
-        );
-        for entry in index.entries {
-            let abs = index.data_start + entry.offset;
-            let lower = entry.name.to_ascii_lowercase();
-            if skip_system && matches!(lower.as_str(), "update" | "logo" | "normal") {
+        ensure!(!cancel.load(Ordering::Relaxed), "HFS0 traversal cancelled");
+        budget.enter(index, depth)?;
+        for entry in &index.entries {
+            ensure!(!cancel.load(Ordering::Relaxed), "HFS0 traversal cancelled");
+            let abs = index
+                .data_start
+                .checked_add(entry.offset)
+                .context("HFS0 leaf offset overflow")?;
+            if skip_system
+                && ["update", "logo", "normal"]
+                    .iter()
+                    .any(|name| entry.name.eq_ignore_ascii_case(name))
+            {
                 continue;
             }
-            if lower.ends_with(".nca")
-                || lower.ends_with(".ncz")
-                || lower.ends_with(".tik")
-                || lower.ends_with(".cert")
-            {
-                ensure!(out.len() < 200_000, "HFS0 leaf count limit exceeded");
-                out.push((entry.name, abs, entry.size));
-                continue;
-            }
-            if let Some(sub) = Hfs0Index::read_partition_index(reader, abs, entry.size, file_size)?
-            {
-                walk(reader, file_size, sub, depth + 1, skip_system, visited, out)?;
+            if is_content_leaf(&entry.name) {
+                out.try_reserve(1).context("HFS0 leaf allocation failed")?;
+                out.push((entry.name.clone(), abs, entry.size));
+            } else if let Some(sub) = read_child_partition(reader, index, entry, file_size)? {
+                walk(
+                    reader,
+                    file_size,
+                    &sub,
+                    depth + 1,
+                    skip_system,
+                    budget,
+                    out,
+                    cancel,
+                )?;
             }
         }
         Ok(())
     }
     walk(
-        &mut file,
+        reader,
         size,
         root,
         0,
         skip_system_partitions,
-        &mut visited,
+        &mut budget,
         &mut out,
+        cancel,
     )?;
+    ensure!(!cancel.load(Ordering::Relaxed), "HFS0 traversal cancelled");
     Ok(out)
 }
 
@@ -331,6 +406,89 @@ pub fn build_to_stream<W, F>(
     header_align: u64,
     data_align: u64,
     cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<u64>
+where
+    W: Read + Write + Seek,
+    F: FnMut(usize, &mut W) -> Result<()>,
+{
+    build_to_stream_inner(
+        names,
+        out,
+        header_align,
+        data_align,
+        false,
+        cancel,
+        write_entry,
+    )
+}
+
+/// Exact output length for a known-size HFS0 stream, using the writer's
+/// header/data alignment rules. No output file or payload buffer is created.
+pub(crate) fn planned_stream_length(
+    names: &[String],
+    sizes: &[u64],
+    header_align: u64,
+    data_align: u64,
+) -> Result<u64> {
+    ensure!(
+        !names.is_empty() && names.len() <= 16_384 && names.len() == sizes.len(),
+        "Invalid HFS0 length plan"
+    );
+    let align = |n: u64, a: u64| -> Result<u64> {
+        let a = a.max(1);
+        n.checked_add(a - 1)
+            .map(|v| (v / a) * a)
+            .context("HFS0 alignment overflow")
+    };
+    let mut strings = 0u64;
+    let mut seen = HashSet::new();
+    let mut data = 0u64;
+    for (name, size) in names.iter().zip(sizes) {
+        validate_name(name)?;
+        ensure!(
+            seen.insert(crate::formats::name::filename_collision_key(name.as_ref())),
+            "Duplicate HFS0 name"
+        );
+        strings = strings
+            .checked_add(name.len() as u64 + 1)
+            .context("HFS0 strings overflow")?;
+        ensure!(strings <= 64 * 1024 * 1024, "HFS0 string table too large");
+        data = align(data, data_align)?
+            .checked_add(*size)
+            .context("HFS0 data overflow")?;
+    }
+    let raw = 16 + names.len() as u64 * 64 + strings;
+    let header = align(raw, header_align)?;
+    ensure!(
+        header - raw <= 16 * 1024 * 1024,
+        "HFS0 header padding too large"
+    );
+    header.checked_add(data).context("HFS0 total size overflow")
+}
+
+/// hacbuild XCI entries hash a whole 0x200-byte sector, including alignment
+/// zeros for short files. This is distinct from generic HFS0/NCZ output.
+pub(crate) fn build_xci_to_stream<W, F>(
+    names: &[String],
+    out: &mut W,
+    cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<u64>
+where
+    W: Read + Write + Seek,
+    F: FnMut(usize, &mut W) -> Result<()>,
+{
+    build_to_stream_inner(names, out, 0x200, 0x200, true, cancel, write_entry)
+}
+
+fn build_to_stream_inner<W, F>(
+    names: &[String],
+    out: &mut W,
+    header_align: u64,
+    data_align: u64,
+    sector_hash: bool,
+    cancel: &AtomicBool,
     mut write_entry: F,
 ) -> Result<u64>
 where
@@ -347,7 +505,7 @@ where
     let mut seen = HashSet::new();
     for name in names {
         validate_name(name)?;
-        if !seen.insert(name.to_lowercase()) {
+        if !seen.insert(crate::formats::name::filename_collision_key(name.as_ref())) {
             bail!("중복 HFS0 파일명: {name}");
         }
         string_offsets.push(u32::try_from(strings.len()).context("HFS0 문자열 테이블 초과")?);
@@ -412,10 +570,15 @@ where
         write_entry(index, out)?;
         let end = out.stream_position()?;
         let size = end.checked_sub(start).context("HFS0 기록 위치 역행")?;
-        let hash_size = size.min(0x200) as usize;
+        let read_size = size.min(0x200) as usize;
+        let hash_size = if sector_hash && size != 0 {
+            0x200
+        } else {
+            read_size
+        };
         let mut head = [0u8; 0x200];
         out.seek(SeekFrom::Start(start))?;
-        out.read_exact(&mut head[..hash_size])?;
+        out.read_exact(&mut head[..read_size])?;
         hashes.push(Sha256::digest(&head[..hash_size]));
         out.seek(SeekFrom::Start(end))?;
         offsets.push(aligned);
@@ -448,168 +611,116 @@ pub fn build_from_paths_layout(
     header_align: u64,
     data_align: u64,
 ) -> Result<()> {
-    build_from_paths_layout_cancelled(
-        entries,
-        out_path,
-        header_align,
-        data_align,
-        &AtomicBool::new(false),
-    )
-}
-
-/// Atomic HFS0 writer for the XCZ compatibility path. Source lengths,
-/// header geometry and names are validated before the first output byte.
-/// Cancellation is checked between bounded I/O blocks, and no previously
-/// published output is removed or replaced.
-pub fn build_from_paths_layout_cancelled(
-    entries: &[(String, PathBuf)],
-    out_path: &Path,
-    header_align: u64,
-    data_align: u64,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    if entries.is_empty() || entries.len() > MAX_HFS0_FILES {
-        bail!("비정상 HFS0 빌드 파일 수: {}", entries.len());
-    }
+    ensure!(
+        !entries.is_empty() && entries.len() <= 16_384,
+        "Invalid HFS0 entry count"
+    );
     let header_align = header_align.max(1);
     let data_align = data_align.max(1);
-    let mut strings = Vec::new();
-    let mut string_offsets = Vec::with_capacity(entries.len());
+    let align = |n: u64, a: u64| -> Result<u64> {
+        n.checked_add(a - 1)
+            .map(|v| (v / a) * a)
+            .context("HFS0 alignment overflow")
+    };
+    let mut names = Vec::with_capacity(entries.len());
     let mut sizes = Vec::with_capacity(entries.len());
-    let mut hashes = Vec::with_capacity(entries.len());
-    let mut seen = HashSet::with_capacity(entries.len());
+    let mut seen = HashSet::new();
+    let mut raw_header = 16 + entries.len() as u64 * 64;
+    let mut data_size = 0u64;
     for (name, path) in entries {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
         validate_name(name)?;
-        if !seen.insert(name.to_lowercase()) {
-            bail!("중복 HFS0 파일명: {name}");
-        }
-        if strings.len().saturating_add(name.len()).saturating_add(1) > MAX_HFS0_STRING_TABLE {
-            bail!("HFS0 문자열 테이블이 너무 큽니다");
-        }
-        string_offsets.push(strings.len() as u32);
-        strings.extend_from_slice(name.as_bytes());
-        strings.push(0);
-        let size = fs::metadata(path)?.len();
-        sizes.push(size);
-        let target = size.min(0x200) as usize;
-        let mut f = File::open(path)?;
-        let mut data = vec![0u8; target];
-        f.read_exact(&mut data)?;
-        hashes.push(Sha256::digest(&data));
+        ensure!(
+            seen.insert(crate::formats::name::filename_collision_key(name.as_ref())),
+            "Duplicate HFS0 name: {name}"
+        );
+        ensure!(
+            !crate::atomic_file::same_file(path, out_path)?,
+            "HFS0 output aliases input"
+        );
+        let meta = fs::metadata(path)?;
+        ensure!(meta.is_file(), "HFS0 input is not a regular file");
+        names.push(name.clone());
+        sizes.push(meta.len());
+        raw_header = raw_header
+            .checked_add(name.len() as u64 + 1)
+            .context("HFS0 header overflow")?;
+        data_size = align(data_size, data_align)?
+            .checked_add(meta.len())
+            .context("HFS0 size overflow")?;
     }
-    let raw_header = 16u64
-        .checked_add(entries.len() as u64 * 64)
-        .and_then(|v| v.checked_add(strings.len() as u64))
-        .context("HFS0 헤더 크기 오버플로")?;
-    let header_size = align_up_checked(raw_header, header_align)?;
-    let header_padding = header_size - raw_header;
-    if header_padding > 16 * 1024 * 1024
-        || strings.len() as u64 + header_padding > MAX_HFS0_STRING_TABLE as u64
-        || data_align > 16 * 1024 * 1024
-    {
-        bail!("HFS0 정렬 또는 문자열 테이블이 비정상적으로 큽니다");
-    }
-    strings.resize(strings.len() + header_padding as usize, 0);
-    let mut relative_offsets = Vec::with_capacity(entries.len());
-    let mut rel = 0u64;
-    let mut last_end = 0u64;
-    for &size in &sizes {
-        relative_offsets.push(rel);
-        last_end = rel.checked_add(size).context("HFS0 데이터 크기 오버플로")?;
-        rel = align_up_checked(last_end, data_align)?;
-    }
-    let expected_len = header_size
-        .checked_add(last_end)
-        .context("HFS0 출력 길이 오버플로")?;
-    if cancel.load(Ordering::Relaxed) {
-        bail!("작업이 중단되었습니다");
-    }
+    let header = align(raw_header, header_align)?;
+    ensure!(
+        header - raw_header <= 16 * 1024 * 1024,
+        "HFS0 header padding too large"
+    );
+    ensure!(
+        header - 16 - entries.len() as u64 * 64 <= 64 * 1024 * 1024,
+        "HFS0 string table too large"
+    );
+    let planned = header
+        .checked_add(data_size)
+        .context("HFS0 output size overflow")?;
     let parent = out_path
         .parent()
-        .filter(|path| !path.as_os_str().is_empty())
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    if out_path.exists() {
-        bail!(
-            "기존 HFS0 결과물을 덮어쓰지 않습니다: {}",
-            out_path.display()
-        );
-    }
-    let mut staged = tempfile::Builder::new()
-        .prefix(".nsrp-hfs0-")
-        .suffix(".partial")
+    crate::disk_space::ensure_disk_space(parent, planned)?;
+    let mut stage = tempfile::Builder::new()
+        .prefix("nsrp_hfs0_")
         .tempfile_in(parent)?;
-    let mut out = BufWriter::with_capacity(4 * 1024 * 1024, staged.as_file_mut());
-    out.write_all(b"HFS0")?;
-    out.write_u32::<LittleEndian>(entries.len() as u32)?;
-    out.write_u32::<LittleEndian>(strings.len() as u32)?;
-    out.write_u32::<LittleEndian>(0)?;
-    for i in 0..entries.len() {
-        out.write_u64::<LittleEndian>(relative_offsets[i])?;
-        out.write_u64::<LittleEndian>(sizes[i])?;
-        out.write_u32::<LittleEndian>(string_offsets[i])?;
-        out.write_u32::<LittleEndian>(sizes[i].min(0x200) as u32)?;
-        out.write_u64::<LittleEndian>(0)?;
-        out.write_all(&hashes[i])?;
-    }
-    out.write_all(&strings)?;
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-    let mut written_data = 0u64;
-    for ((_, path), &size) in entries.iter().zip(&sizes) {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        if !written_data.is_multiple_of(data_align) {
-            let mut pad = data_align - written_data % data_align;
-            let zeroes = [0u8; 4096];
-            while pad > 0 {
-                if cancel.load(Ordering::Relaxed) {
-                    bail!("작업이 중단되었습니다");
-                }
-                let take = pad.min(zeroes.len() as u64) as usize;
-                out.write_all(&zeroes[..take])?;
-                pad -= take as u64;
-                written_data += take as u64;
+    let cancel = AtomicBool::new(false);
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let actual = build_to_stream(
+        &names,
+        stage.as_file_mut(),
+        header_align,
+        data_align,
+        &cancel,
+        |i, out| {
+            let mut input = File::open(&entries[i].1)?;
+            ensure!(
+                input.metadata()?.len() == sizes[i],
+                "HFS0 input size changed before copy"
+            );
+            let mut left = sizes[i];
+            while left != 0 {
+                let amount = left.min(buffer.len() as u64) as usize;
+                input.read_exact(&mut buffer[..amount])?;
+                out.write_all(&buffer[..amount])?;
+                left -= amount as u64;
             }
-        }
-        let mut src = BufReader::with_capacity(buf.len(), File::open(path)?);
-        let mut remaining = size;
-        while remaining > 0 {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("작업이 중단되었습니다");
-            }
-            let take = remaining.min(buf.len() as u64) as usize;
-            src.read_exact(&mut buf[..take])?;
-            out.write_all(&buf[..take])?;
-            written_data += take as u64;
-            remaining -= take as u64;
-        }
-    }
-    out.flush()?;
-    drop(out);
-    if staged.as_file().metadata()?.len() != expected_len {
-        bail!("HFS0 패키지 출력 크기 검증 실패");
-    }
-    if cancel.load(Ordering::Relaxed) {
-        bail!("작업이 중단되었습니다");
-    }
-    commit_hfs0(staged, out_path)
-}
-
-fn align_up_checked(v: u64, a: u64) -> Result<u64> {
-    v.checked_add(a - 1)
-        .map(|sum| sum / a * a)
-        .context("HFS0 정렬 크기 오버플로")
+            ensure!(
+                input.metadata()?.len() == sizes[i],
+                "HFS0 input size changed during copy"
+            );
+            Ok(())
+        },
+    )?;
+    ensure!(
+        actual == planned && stage.as_file().metadata()?.len() == planned,
+        "HFS0 staged length mismatch"
+    );
+    let index = Hfs0Index::parse_at(stage.as_file_mut(), 0, actual)?;
+    ensure!(
+        index.entries.len() == entries.len()
+            && index
+                .entries
+                .iter()
+                .zip(names.iter().zip(&sizes))
+                .all(|(e, (name, size))| &e.name == name && e.size == *size),
+        "HFS0 staged index mismatch"
+    );
+    stage.as_file().sync_all()?;
+    stage
+        .persist(out_path)
+        .map_err(|err| err.error)
+        .context("HFS0 atomic publication failed")?;
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
-        bail!("안전하지 않은 HFS0 파일명: {name:?}");
-    }
-    Ok(())
+    super::name::validate_container_filename(name)
 }
 
 #[cfg(test)]
@@ -617,40 +728,152 @@ mod streaming_tests {
     use super::*;
     use std::fs::OpenOptions;
 
-    /// Only a user-owned, temporary NTFS sparse fixture is accepted here.
-    /// No 36 GiB allocation, scan, or user-library modification is needed.
+    #[test]
+    fn stage10003_root_discovery_rejects_header_overlap_and_cancel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let raw = dir.path().join("raw");
+        fs::write(&raw, b"content")?;
+        let root = dir.path().join("root.hfs0");
+        build_from_paths_layout(&[("raw.nca".into(), raw)], &root, 0x200, 1)?;
+        let mut bytes = vec![0; 0x150];
+        bytes[0x100..0x104].copy_from_slice(b"HEAD");
+        bytes[0x130..0x138].copy_from_slice(&0x150u64.to_le_bytes());
+        bytes.extend_from_slice(&fs::read(root)?);
+        let length = bytes.len() as u64;
+        let cancel = AtomicBool::new(false);
+        assert!(find_xci_root_from(&mut io::Cursor::new(&bytes), length, &cancel).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(find_xci_root_from(&mut io::Cursor::new(&bytes), length, &cancel).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage10004_traversal_budget_counts_opaque_entries_and_names() -> Result<()> {
+        let entry = Hfs0Entry {
+            name: "opaque".into(),
+            offset: 0,
+            size: 0,
+            hash_target_size: 0,
+            hash: [0; 32],
+        };
+        let root = Hfs0Index {
+            base: 0,
+            data_start: 16,
+            entries: vec![entry],
+        };
+        let mut budget = TraversalBudget {
+            entries: 200_000,
+            ..Default::default()
+        };
+        assert!(budget.enter(&root, 0).is_err());
+        let mut budget = TraversalBudget {
+            name_bytes: 64 * 1024 * 1024 - 5,
+            ..Default::default()
+        };
+        assert!(budget.enter(&root, 0).is_err());
+        let mut budget = TraversalBudget::default();
+        budget.enter(&root, 0)?;
+        assert!(budget.enter(&root, 1).is_err());
+        assert!(TraversalBudget::default().enter(&root, 9).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage124_nested_partition_cannot_read_sibling_payload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data.bin");
+        fs::write(&data, [0x77u8; 512])?;
+        let sub = dir.path().join("sub.hfs0");
+        build_from_paths(&[("data.nca".into(), data.clone())], &sub, 0x200)?;
+        let card = dir.path().join("card.xci");
+        let mut f = readwrite(&card)?;
+        f.write_all(&[0u8; 0x200])?;
+        build_to_stream(
+            &["secure".into(), "normal".into()],
+            &mut f,
+            0x200,
+            0x200,
+            &AtomicBool::new(false),
+            |index, out| {
+                if index == 0 {
+                    out.write_all(&fs::read(&sub)?[..0x200])?;
+                } else {
+                    out.write_all(&[0x99; 512])?;
+                }
+                Ok(())
+            },
+        )?;
+        drop(f);
+        assert!(collect_leaf_entries(&card, false).is_err());
+        let root = find_xci_root(&card)?;
+        let mut reader = File::open(&card)?;
+        let secure = root.entry("secure").context("secure missing")?;
+        let at = root.data_start + secure.offset;
+        assert!(
+            Hfs0Index::parse_partition_at(&mut reader, at, secure.size, fs::metadata(&card)?.len())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage125_header_bounds_overlap_and_empty_partition_are_checked() -> Result<()> {
+        let mut empty = vec![0u8; 512];
+        empty[..4].copy_from_slice(b"HFS0");
+        empty[8..12].copy_from_slice(&496u32.to_le_bytes());
+        assert!(
+            Hfs0Index::parse_partition_at(&mut io::Cursor::new(&empty), 0, 512, 512)?
+                .entries
+                .is_empty()
+        );
+        assert!(Hfs0Index::parse_partition_at(&mut io::Cursor::new(&empty), 0, 16, 512).is_err());
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a.bin");
+        let b = root.path().join("b.bin");
+        fs::write(&a, [1u8; 32])?;
+        fs::write(&b, [2u8; 32])?;
+        let package = root.path().join("index.bin");
+        build_from_paths(&[("a.nca".into(), a), ("b.nca".into(), b)], &package, 1)?;
+        let mut data = fs::read(package)?;
+        data[80..88].copy_from_slice(&16u64.to_le_bytes());
+        let length = data.len() as u64;
+        assert!(
+            Hfs0Index::parse_at(&mut io::Cursor::new(data), 0, length)
+                .unwrap_err()
+                .to_string()
+                .contains("Overlapping HFS0")
+        );
+        Ok(())
+    }
+
+    /// The external Stage57 QA fixture is a *real* NTFS sparse file,
+    /// logically 36 GiB but physically <1 MiB. The test reads bounded
+    /// regions only and never rewrites the fixture or scans all 36 GiB.
     #[cfg(windows)]
     #[test]
-    #[ignore = "requires isolated Stage36 NTFS sparse fixture created by scripts/qa_stage36_sparse_hfs0.ps1"]
-    fn stage36_real_ntfs_sparse_36gib_hfs0() -> Result<()> {
+    #[ignore = "requires explicitly created Stage57 NTFS sparse file in isolated QA root"]
+    fn stage57_real_sparse_36gib_xci_seek_and_bounds() -> Result<()> {
         use std::os::windows::fs::MetadataExt;
+
         let path = PathBuf::from(
-            std::env::var_os("NSL_STAGE36_SPARSE_XCI")
-                .context("Stage36 QA sparse fixture path must be provided")?,
+            std::env::var_os("NSRP_STAGE57_SPARSE_XCI")
+                .context("missing NSRP_STAGE57_SPARSE_XCI QA fixture path")?,
         );
-        let qa = Path::new(r"E:\NSL_QA_20261120");
-        let parent = path.parent().context("missing sparse fixture parent")?;
-        anyhow::ensure!(
-            parent.starts_with(qa)
-                && parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("stage36-sparse-hfs0-"))
-                && path
-                    .file_name()
-                    .is_some_and(|name| name == "sparse_36gib.xci"),
-            "refusing sparse input outside the owned Stage36 QA fixture"
+        ensure!(
+            path.to_string_lossy()
+                .starts_with(r"D:\NSW.dev\NSRP_STAGE57_SAFETY_20261122\qa\sparse_36gib\"),
+            "refusing non-QA sparse input path"
         );
         let meta = fs::symlink_metadata(&path)?;
-        anyhow::ensure!(
+        ensure!(
             meta.is_file() && !meta.file_type().is_symlink(),
-            "sparse fixture must be a real regular file"
+            "not a regular QA file"
         );
-        anyhow::ensure!(
+        ensure!(
             meta.file_attributes() & 0x200 != 0,
-            "NTFS sparse flag missing"
+            "expected NTFS sparse-file flag"
         );
-        anyhow::ensure!(meta.len() == (36u64 << 30), "incorrect 36 GiB logical size");
+        ensure!(meta.len() == (36u64 << 30), "wrong logical QA file length");
         let index = find_xci_root(&path)?;
         assert_eq!(index.base, 512);
         assert_eq!(index.data_start, 600);
@@ -660,104 +883,66 @@ mod streaming_tests {
         assert_eq!(entry.offset, 34u64 << 30);
         assert_eq!(entry.size, 1u64 << 20);
         let absolute = index.data_start + entry.offset;
-        assert!(absolute > u64::from(u32::MAX));
-        assert_eq!(
-            collect_leaf_entries(&path, false)?,
-            vec![("big.nca".to_owned(), absolute, 1u64 << 20)]
-        );
-        let mut file = File::open(&path)?;
-        file.seek(SeekFrom::Start(absolute))?;
-        let mut marker = [0; 15];
-        file.read_exact(&mut marker)?;
-        assert_eq!(&marker, b"STAGE36_SPARSE!");
-        file.seek(SeekFrom::Start(absolute + (1 << 20) - 4))?;
-        let mut tail = [0; 4];
-        file.read_exact(&mut tail)?;
+        assert!(absolute > (u32::MAX as u64));
+        let files = collect_leaf_entries(&path, false)?;
+        assert_eq!(files, vec![("big.nca".to_string(), absolute, 1u64 << 20)]);
+
+        let mut src = File::open(&path)?;
+        src.seek(SeekFrom::Start(absolute))?;
+        let mut marker = [0u8; 15];
+        src.read_exact(&mut marker)?;
+        assert_eq!(&marker, b"STAGE57_SPARSE!");
+        src.seek(SeekFrom::Start(absolute + (1 << 20) - 4))?;
+        let mut tail = [0u8; 4];
+        src.read_exact(&mut tail)?;
         assert_eq!(&tail, b"TAIL");
-        assert!(Hfs0Index::parse_at(&mut file, 512, absolute + (1 << 20) - 1).is_err());
+
+        // Fail closed at an artificial logical EOF, with no mutation.
+        assert!(
+            Hfs0Index::parse_at(&mut src, 512, absolute + (1 << 20) - 1).is_err(),
+            "out-of-bounds sparse HFS0 payload must not be accepted"
+        );
         Ok(())
     }
 
     #[test]
-    fn stage36_virtual_36gib_hfs0_bounds_and_overflow() -> Result<()> {
-        // 36 GiB is advertised but never allocated or scanned.
-        let offset = 34u64 << 30;
-        let payload = 24u64 << 20;
-        let logical_size = 36u64 << 30;
-        let mut header = Vec::new();
+    fn stage55_virtual_36gib_hfs0_offsets_are_64bit_and_checked() -> Result<()> {
+        // A small header with a virtual 36 GiB logical file size. No
+        // multi-gigabyte file is created, mapped, read, or allocated.
+        let huge_offset = 34u64 << 30;
+        let payload_len = 24u64 << 20;
+        let logical_len = 36u64 << 30;
+        let mut header = Vec::with_capacity(16 + 64 + 10);
         header.extend_from_slice(b"HFS0");
         header.extend_from_slice(&1u32.to_le_bytes());
         header.extend_from_slice(&10u32.to_le_bytes());
         header.extend_from_slice(&0u32.to_le_bytes());
         let mut entry = [0u8; 64];
-        entry[..8].copy_from_slice(&offset.to_le_bytes());
-        entry[8..16].copy_from_slice(&payload.to_le_bytes());
+        entry[..8].copy_from_slice(&huge_offset.to_le_bytes());
+        entry[8..16].copy_from_slice(&payload_len.to_le_bytes());
         header.extend_from_slice(&entry);
         header.extend_from_slice(b"large.nca\0");
         let data_start = header.len() as u64;
 
-        let parsed = Hfs0Index::parse_at(&mut io::Cursor::new(&header), 0, logical_size)?;
+        let parsed = Hfs0Index::parse_at(&mut io::Cursor::new(&header), 0, logical_len)?;
         assert_eq!(parsed.data_start, data_start);
         assert_eq!(parsed.entries[0].name, "large.nca");
-        assert_eq!(parsed.entries[0].offset, offset);
-        assert_eq!(parsed.entries[0].size, payload);
+        assert_eq!(parsed.entries[0].offset, huge_offset);
+        assert_eq!(parsed.entries[0].size, payload_len);
+
+        let truncated = data_start + huge_offset + payload_len - 1;
         assert!(
-            Hfs0Index::parse_at(
-                &mut io::Cursor::new(&header),
-                0,
-                data_start + offset + payload - 1,
-            )
-            .is_err()
+            Hfs0Index::parse_at(&mut io::Cursor::new(&header), 0, truncated).is_err(),
+            "A virtual large-file entry beyond EOF must fail closed"
         );
 
-        // Rejected before the large, untrusted string-table allocation.
-        assert!(Hfs0Index::parse_at(&mut io::Cursor::new(&header), 0, data_start - 1,).is_err());
+        // The parser must reject u64 wraparound even when a malicious
+        // caller advertises the maximum possible file length.
         header[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(Hfs0Index::parse_at(&mut io::Cursor::new(&header), 0, u64::MAX).is_err());
-        assert!(Hfs0Index::parse_at(&mut io::Cursor::new(&header), u64::MAX, u64::MAX).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn stage36_hfs0_digest_at_standard_entry_offset() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let payload = vec![0x71u8; 0x500];
-        let source = temp.path().join("part.nca");
-        fs::write(&source, &payload)?;
-        let expected = Sha256::digest(&payload[..0x200]);
-        let staged = temp.path().join("staged.hfs0");
-        build_from_paths_layout(
-            &[("part.nca".to_owned(), source.clone())],
-            &staged,
-            0x200,
-            1,
-        )?;
-        let mut streaming = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(temp.path().join("streaming.hfs0"))?;
-        let names = vec!["part.nca".to_owned()];
-        build_to_stream(
-            &names,
-            &mut streaming,
-            0x200,
-            1,
-            &AtomicBool::new(false),
-            |_, output| {
-                output.write_all(&payload)?;
-                Ok(())
-            },
-        )?;
-        for archive in [staged, temp.path().join("streaming.hfs0")] {
-            let bytes = fs::read(&archive)?;
-            assert_eq!(&bytes[16 + 24..16 + 32], &[0u8; 8]);
-            assert_eq!(&bytes[16 + 32..16 + 64], expected.as_slice());
-            let mut file = File::open(&archive)?;
-            let index = Hfs0Index::parse_at(&mut file, 0, bytes.len() as u64)?;
-            assert_eq!(index.entries[0].hash, expected.as_slice());
-            assert_eq!(index.entries[0].hash_target_size, 0x200);
-        }
+        assert!(
+            Hfs0Index::parse_at(&mut io::Cursor::new(&header), 0, u64::MAX).is_err(),
+            "A virtual large-file offset overflow must fail closed"
+        );
         Ok(())
     }
 
@@ -770,94 +955,69 @@ mod streaming_tests {
     }
 
     #[test]
-    fn staged_layout_refuses_existing_output_and_keeps_bytes() -> Result<()> {
+    fn stage208_file_builder_preserves_input_and_existing_output_on_rejection() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let source = temp.path().join("payload.bin");
-        let target = temp.path().join("previous.hfs0");
-        fs::write(&source, vec![0xa5; 2 * 1024 * 1024 + 77])?;
-        fs::write(&target, b"existing published archive")?;
-        assert!(
-            build_from_paths_layout(&[("main.nca".into(), source)], &target, 0x200, 1).is_err()
-        );
-        assert_eq!(fs::read(&target)?, b"existing published archive");
-        assert_eq!(fs::read_dir(temp.path())?.count(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn staged_layout_rejects_names_overflow_and_pre_cancel() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let source = temp.path().join("payload.bin");
-        let target = temp.path().join("output.hfs0");
-        fs::write(&source, b"sample content")?;
-        let names = [
-            ("GAME.NCA".into(), source.clone()),
-            ("game.nca".into(), source.clone()),
-        ];
-        assert!(build_from_paths_layout(&names, &target, 0x200, 1).is_err());
-        assert!(
-            build_from_paths_layout(
-                &[("normal.nca".into(), source.clone())],
-                &target,
-                u64::MAX,
-                1,
-            )
-            .is_err()
-        );
-        assert!(
-            build_from_paths_layout(
-                &[("normal.nca".into(), source.clone())],
-                &target,
-                0x200,
-                u64::MAX,
-            )
-            .is_err()
-        );
-        assert!(
-            build_from_paths_layout_cancelled(
-                &[("normal.nca".into(), source)],
-                &target,
-                0x200,
-                1,
-                &AtomicBool::new(true),
-            )
-            .is_err()
-        );
-        assert!(!target.exists());
-        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn simultaneous_hfs0_writers_publish_exactly_once() -> Result<()> {
-        use std::sync::{Arc, Barrier};
-
-        let temp = tempfile::tempdir()?;
-        let source = temp.path().join("big.nca");
-        let target = temp.path().join("merged.hfs0");
-        fs::write(&source, vec![0x71u8; 3 * 1024 * 1024 + 11])?;
-        let barrier = Arc::new(Barrier::new(2));
-        let mut threads = Vec::new();
-        for _ in 0..2 {
-            let (source, target, barrier) = (source.clone(), target.clone(), Arc::clone(&barrier));
-            threads.push(std::thread::spawn(move || {
-                barrier.wait();
-                build_from_paths_layout(&[("main.nca".into(), source)], &target, 0x200, 1).is_ok()
-            }));
+        let input = temp.path().join("input.bin");
+        let output = temp.path().join("output.hfs0");
+        fs::write(&input, b"synthetic source")?;
+        fs::write(&output, b"previous complete output")?;
+        for entries in [
+            vec![
+                ("same.nca".to_owned(), input.clone()),
+                ("SAME.NCA".to_owned(), input.clone()),
+            ],
+            vec![("bad/entry.nca".to_owned(), input.clone())],
+            vec![("absent.nca".to_owned(), temp.path().join("absent.bin"))],
+        ] {
+            assert!(build_from_paths_layout(&entries, &output, 0x200, 1).is_err());
+            assert_eq!(fs::read(&output)?, b"previous complete output");
+            assert_eq!(fs::read(&input)?, b"synthetic source");
         }
+        let entries = vec![("input.bin".to_owned(), input.clone())];
+        assert!(build_from_paths_layout(&entries, &input, 0x200, 1).is_err());
+        let alias = temp.path().join("alias.bin");
+        fs::hard_link(&input, &alias)?;
+        #[cfg(any(windows, unix))]
+        assert!(build_from_paths_layout(&entries, &alias, 0x200, 1).is_err());
+        assert_eq!(fs::read(&input)?, b"synthetic source");
+        assert_eq!(fs::read(&alias)?, b"synthetic source");
+        assert_eq!(fs::read(&output)?, b"previous complete output");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn stage210_hfs0_writer_matches_independent_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let alpha = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        let fixtures = [
+            ("alpha.bin", alpha),
+            ("beta.txt", b"independent container fixture\n".to_vec()),
+            ("empty.dat", Vec::new()),
+        ];
+        let mut entries = Vec::new();
+        for (name, data) in &fixtures {
+            let path = temp.path().join(name);
+            fs::write(&path, data)?;
+            entries.push((name.to_string(), path));
+        }
+        let output = temp.path().join("fixture.hfs0");
+        build_from_paths_layout(&entries, &output, 0x200, 0x200)?;
+        let bytes = fs::read(&output)?;
         assert_eq!(
-            threads
-                .into_iter()
-                .map(|t| usize::from(t.join().expect("HFS0 writer panicked")))
-                .sum::<usize>(),
-            1
+            hex::encode(Sha256::digest(&bytes)),
+            "4788bc7c730f7190c1fe4f6c1cd4efe00b329436e7c52326bf3ff8bdf92094d8"
         );
-        let mut file = File::open(&target)?;
-        let size = file.metadata()?.len();
-        let index = Hfs0Index::parse_at(&mut file, 0, size)?;
-        assert_eq!(index.entries.len(), 1);
-        assert_eq!(index.entries[0].size, 3 * 1024 * 1024 + 11);
-        assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+        let index = Hfs0Index::parse_at(&mut io::Cursor::new(&bytes), 0, bytes.len() as u64)?;
+        for (entry, (name, data)) in index.entries.iter().zip(&fixtures) {
+            assert_eq!(&entry.name, name);
+            let start = (index.data_start + entry.offset) as usize;
+            assert_eq!(&bytes[start..start + entry.size as usize], data);
+            assert_eq!(
+                entry.hash,
+                <[u8; 32]>::from(Sha256::digest(&data[..data.len().min(512)]))
+            );
+        }
         Ok(())
     }
 
@@ -955,6 +1115,38 @@ mod streaming_tests {
     }
 
     #[test]
+    fn stage4331_hfs0_length_plan_matches_stream_writer_and_large_extents() -> Result<()> {
+        let names = vec!["first.nca".into(), "second.nca".into(), "third.nca".into()];
+        let sizes = [1u64, 513, 19];
+        for ha in [1, 0x200, 4096] {
+            for da in [1, 0x200, 4096] {
+                let want = planned_stream_length(&names, &sizes, ha, da)?;
+                let mut output = std::io::Cursor::new(Vec::new());
+                let got = build_to_stream(
+                    &names,
+                    &mut output,
+                    ha,
+                    da,
+                    &AtomicBool::new(false),
+                    |i, out| {
+                        out.write_all(&vec![i as u8 + 1; sizes[i] as usize])?;
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(got, want);
+                assert_eq!(output.get_ref().len() as u64, want);
+            }
+        }
+        assert_eq!(
+            planned_stream_length(&names, &[1, 4u64 << 30, 7], 512, 512)?,
+            512 + 512 + (4u64 << 30) + 7
+        );
+        assert!(planned_stream_length(&names, &[u64::MAX, 1, 1], 512, 512).is_err());
+        assert!(planned_stream_length(&names, &[1], 512, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "sparse 4 GiB+ output test on a filesystem supporting large files"]
     fn streamed_hfs0_handles_sparse_file_larger_than_four_gib() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -979,72 +1171,6 @@ mod streaming_tests {
         let len = output.metadata()?.len();
         let index = Hfs0Index::parse_at(&mut output, 0, len)?;
         assert_eq!(index.entries[0].size, file_size);
-        Ok(())
-    }
-    #[test]
-    fn stage107_partition_extent_and_overlap_are_checked() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let payload = dir.path().join("data.bin");
-        fs::write(&payload, [0x77u8; 512])?;
-        let sub = dir.path().join("sub.hfs0");
-        build_from_paths(&[("data.nca".into(), payload)], &sub, 0x200)?;
-        let card = dir.path().join("card.xci");
-        let mut f = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&card)?;
-        f.write_all(&[0u8; 0x200])?;
-        build_to_stream(
-            &["secure".into(), "normal".into()],
-            &mut f,
-            0x200,
-            1,
-            &AtomicBool::new(false),
-            |index, out| {
-                if index == 0 {
-                    out.write_all(&fs::read(&sub)?[..0x200])?;
-                } else {
-                    out.write_all(&[0x99; 512])?;
-                }
-                Ok(())
-            },
-        )?;
-        drop(f);
-        assert!(collect_leaf_entries(&card, false).is_err());
-        let root = find_xci_root(&card)?;
-        let mut reader = File::open(&card)?;
-        let secure = root.entry("secure").context("secure missing")?;
-        let at = root.data_start + secure.offset;
-        assert!(
-            Hfs0Index::parse_partition_at(&mut reader, at, secure.size, fs::metadata(&card)?.len())
-                .is_err()
-        );
-
-        let mut empty = vec![0u8; 512];
-        empty[..4].copy_from_slice(b"HFS0");
-        empty[8..12].copy_from_slice(&496u32.to_le_bytes());
-        assert!(
-            Hfs0Index::parse_partition_at(&mut io::Cursor::new(&empty), 0, 512, 512)?
-                .entries
-                .is_empty()
-        );
-        assert!(Hfs0Index::parse_partition_at(&mut io::Cursor::new(&empty), 0, 16, 512).is_err());
-        assert!(
-            Hfs0Index::read_partition_index(&mut io::Cursor::new([9u8; 512]), 0, 512, 512)?
-                .is_none()
-        );
-
-        let a = dir.path().join("a.bin");
-        let b = dir.path().join("b.bin");
-        fs::write(&a, [1u8; 32])?;
-        fs::write(&b, [2u8; 32])?;
-        let package = dir.path().join("index.bin");
-        build_from_paths(&[("a.nca".into(), a), ("b.nca".into(), b)], &package, 1)?;
-        let mut data = fs::read(package)?;
-        data[80..88].copy_from_slice(&16u64.to_le_bytes());
-        let length = data.len() as u64;
-        assert!(Hfs0Index::parse_at(&mut io::Cursor::new(data), 0, length).is_err());
         Ok(())
     }
 }

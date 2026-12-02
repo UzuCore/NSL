@@ -14,6 +14,7 @@ $allowed = @(
     'nsl.exe', 'nsl-manifest.json',
     'licenses/memmap2-MIT.txt',
     'licenses/nsrp-MIT.txt',
+    'licenses/sevenz-rust2-Apache-2.0.txt',
     'licenses/zstd-BSD-3-Clause.txt',
     'licenses/zstd-sys-BSD-2-Clause.txt',
     'licenses/zstd-sys-BSD-3-Clause.txt',

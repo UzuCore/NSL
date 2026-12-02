@@ -1,37 +1,11 @@
-use anyhow::{Context, Result, bail};
+//! Former external helper API retained for Rust callers only.
+//! No runtime process launcher is compiled in any feature profile.
+use anyhow::{Result, bail};
 use std::{
     ffi::OsString,
-    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::Duration,
+    sync::atomic::AtomicBool,
 };
-
-// Tool output can be arbitrarily large or malformed. Preserve the useful
-// trailing diagnostics while always draining pipes to prevent deadlocks.
-const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
-
-fn read_tool_output_tail(mut stream: impl Read) -> Vec<u8> {
-    let mut output = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        let count = match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => count,
-        };
-        let overflow = output
-            .len()
-            .saturating_add(count)
-            .saturating_sub(MAX_TOOL_OUTPUT_BYTES);
-        if overflow > 0 {
-            output.drain(..overflow);
-        }
-        output.extend_from_slice(&chunk[..count]);
-    }
-    output
-}
 
 #[derive(Debug, Clone)]
 pub struct ToolOutput {
@@ -42,7 +16,15 @@ pub struct ToolOutput {
 
 impl ToolOutput {
     pub fn success(&self) -> bool {
+        // Pinned hactool has been observed to print this fatal diagnostic
+        // and then "Done!" with exit status zero on a synthetic input.
+        // Never publish an incomplete result on that false-success status.
         self.code == 0
+            && !self
+                .stdout
+                .lines()
+                .chain(self.stderr.lines())
+                .any(|line| line.trim() == "Invalid NCA header! Are keys correct?")
     }
 
     pub fn combined(&self) -> String {
@@ -57,64 +39,18 @@ impl ToolOutput {
 
 pub fn run_tool<I, S>(
     program: &Path,
-    args: I,
-    cwd: Option<&Path>,
-    cancel: &AtomicBool,
+    _args: I,
+    _cwd: Option<&Path>,
+    _cancel: &AtomicBool,
 ) -> Result<ToolOutput>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
-    if !program.is_file() {
-        bail!("필수 도구가 없습니다: {}", program.display());
-    }
-    if cancel.load(Ordering::Relaxed) {
-        bail!("작업이 중단되었습니다");
-    }
-    let mut command = Command::new(program);
-    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    command.args(&args);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("도구 실행 실패: {}", program.display()))?;
-    let stdout = child.stdout.take().context("stdout pipe 생성 실패")?;
-    let stderr = child.stderr.take().context("stderr pipe 생성 실패")?;
-    let out_thread = thread::spawn(move || read_tool_output_tail(stdout));
-    let err_thread = thread::spawn(move || read_tool_output_tail(stderr));
-
-    let status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_thread.join();
-            let _ = err_thread.join();
-            bail!("작업이 중단되었습니다");
-        }
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        thread::sleep(Duration::from_millis(40));
-    };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-    Ok(ToolOutput {
-        code: status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-    })
+    bail!(
+        "Legacy helper disabled; ROM processing is native-only: {}",
+        program.file_name().unwrap_or_default().to_string_lossy()
+    )
 }
 
 pub fn require_tools(base: &Path, names: &[&str]) -> Result<Vec<PathBuf>> {
@@ -131,17 +67,49 @@ pub fn require_tools(base: &Path, names: &[&str]) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+/// Pinned executable for explicitly requested, ignored QA comparisons.
+/// This function and its subprocess callers never enter production code.
+#[cfg(test)]
+pub(crate) fn test_reference_libhac() -> Result<PathBuf> {
+    use anyhow::ensure;
+    use sha2::{Digest, Sha256};
+    let path = std::env::var_os("NSRP_LIBHAC_REFERENCE_EXE")
+        .map(PathBuf::from)
+        .unwrap_or(
+            std::env::current_dir()?.join("_qa/libhac-upstream-fefa38ff/oracle/hactoolnet.exe"),
+        );
+    let mut file = std::fs::File::open(&path)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    ensure!(
+        hex::encode(digest.finalize())
+            == "dd7bba5fea4332c6df581511c38e3e6920b6a5292325573e7a5c1ea40d6a306d",
+        "LibHac QA reference binary hash mismatch"
+    );
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn tool_output_capture_keeps_tail_with_bounded_memory() {
-        let mut bytes = vec![b'x'; 1024 * 1024];
-        bytes.extend_from_slice(b"\nFATAL: final error message\n");
-        let output = read_tool_output_tail(std::io::Cursor::new(bytes));
-        assert_eq!(output.len(), MAX_TOOL_OUTPUT_BYTES);
-        assert!(output.ends_with(b"FATAL: final error message\n"));
+    fn stage226_explicit_hactool_header_failure_is_not_success() {
+        let observed = ToolOutput {
+            code: 0,
+            stdout: "Done!\r\n".into(),
+            stderr: "Invalid NCA header! Are keys correct?\r\n".into(),
+        };
+        assert!(!observed.success());
+        let normal = ToolOutput {
+            code: 0,
+            stdout: "Done!\n".into(),
+            stderr: String::new(),
+        };
+        assert!(normal.success());
+        assert_eq!(normal.combined(), "Done!\n");
+        let failed = ToolOutput { code: 1, ..normal };
+        assert!(!failed.success());
     }
 
     #[test]
@@ -151,5 +119,24 @@ mod tests {
         let missing = temp.path().join("not-a-tool.exe");
         assert!(run_tool(&missing, Vec::<OsString>::new(), None, &cancelled).is_err());
         assert!(require_tools(temp.path(), &["hactool.exe"]).is_err());
+    }
+
+    #[test]
+    fn stage121_disabled_helpers_are_rejected_before_launch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for (name, enabled) in [
+            ("hacbuild.exe", false),
+            ("hactool.exe", false),
+            ("hactoolnet.exe", false),
+        ] {
+            if !enabled {
+                let path = temp.path().join(name);
+                std::fs::write(&path, b"not an executable")?;
+                let error = run_tool(&path, Vec::<OsString>::new(), None, &AtomicBool::new(false))
+                    .unwrap_err();
+                assert!(error.to_string().contains("Legacy helper disabled"));
+            }
+        }
+        Ok(())
     }
 }

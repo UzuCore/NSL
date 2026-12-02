@@ -57,6 +57,40 @@ pub(crate) fn cached_keys(path: &Path) -> Option<Arc<Keys>> {
     Some(keys)
 }
 
+/// Share the full NSRP keyset for read-only metadata scans, including the
+/// optional adjacent title database. Invalidate on either file's stamp.
+pub(crate) fn cached_core_keys(path: &Path) -> Option<Arc<nsrp_core::keys::KeySet>> {
+    type Stamp = (Option<SystemTime>, u64);
+    struct CoreCache {
+        path: PathBuf,
+        prod: Stamp,
+        title: Option<Stamp>,
+        keys: Arc<nsrp_core::keys::KeySet>,
+    }
+    static CACHE: OnceLock<Mutex<Option<CoreCache>>> = OnceLock::new();
+    let stamp = |p: &Path| fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
+    let prod = stamp(path)?;
+    let title_path = path.with_file_name("title.keys");
+    let title = stamp(&title_path);
+    let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
+    if let Some(saved) = guard.as_ref() {
+        if saved.path == path && saved.prod == prod && saved.title == title {
+            return Some(Arc::clone(&saved.keys));
+        }
+    }
+    let keys = Arc::new(nsrp_core::keys::KeySet::load_with_local_title_keys(path).ok()?);
+    if stamp(path) != Some(prod) || stamp(&title_path) != title {
+        return None;
+    }
+    *guard = Some(CoreCache {
+        path: path.to_path_buf(),
+        prod,
+        title,
+        keys: Arc::clone(&keys),
+    });
+    Some(keys)
+}
+
 impl Keys {
     fn from_file(path: &Path) -> Option<Self> {
         let text = fs::read_to_string(path).ok()?;

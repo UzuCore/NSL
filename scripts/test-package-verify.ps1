@@ -26,7 +26,7 @@ function Assert-Invalid([string]$scenario) {
 try {
     New-Item -ItemType Directory -Path (Join-Path $stage 'licenses') -Force | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $stage 'nsl.exe'), 'fake test executable', $utf8)
-    foreach ($name in @('memmap2-MIT.txt', 'nsrp-MIT.txt', 'zstd-BSD-3-Clause.txt', 'zstd-sys-BSD-2-Clause.txt', 'zstd-sys-BSD-3-Clause.txt')) {
+    foreach ($name in @('memmap2-MIT.txt', 'nsrp-MIT.txt', 'sevenz-rust2-Apache-2.0.txt', 'zstd-BSD-3-Clause.txt', 'zstd-sys-BSD-2-Clause.txt', 'zstd-sys-BSD-3-Clause.txt')) {
         [System.IO.File]::WriteAllText((Join-Path $stage ('licenses\' + $name)), 'mock license notice', $utf8)
     }
     $exeHash = (Get-FileHash -LiteralPath (Join-Path $stage 'nsl.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -60,6 +60,15 @@ try {
         try { $writer.Write('{"token":"not-for-release"}') } finally { $writer.Dispose() }
     } finally { $zip.Dispose() }
     Assert-Invalid 'unexpected nested JSON'
+
+    New-SampleZip
+    $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $entry = $zip.CreateEntry('bin/hactool.exe')
+        $writer = [System.IO.StreamWriter]::new($entry.Open())
+        try { $writer.Write('dummy legacy helper') } finally { $writer.Dispose() }
+    } finally { $zip.Dispose() }
+    Assert-Invalid 'unexpected external ROM helper'
 
     New-SampleZip
     [System.IO.File]::WriteAllText((Join-Path $stage 'nsl.exe'), 'changed after ZIP creation', $utf8)

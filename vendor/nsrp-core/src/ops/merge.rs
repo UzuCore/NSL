@@ -1,25 +1,35 @@
 use crate::{
-    formats::{ncz_stream::decompress_ncz_region_to_nca, pfs0::build_from_paths},
+    atomic_file::{ensure_distinct_output, publish_generated_file},
+    formats::{
+        nca::validate_legacy_ticketless_nca_region_for_hash,
+        ncz_stream::{decompress_ncz_region_to_nca, reconstructed_nca_size},
+        pfs0::{Pfs0Source, build_from_sources},
+    },
     keys::KeySet,
     ops::{
         cnmt::{
-            CnmtInfo, ContentMetaType, base_title_id, discover_game_metadata,
-            get_title_from_control_nca, resolve_content_entry,
+            self, CnmtContent, CnmtInfo, ContentMetaType, base_title_id,
+            get_title_from_control_nca, parse_nacp_title, resolve_content_entry,
         },
-        compress::{CompressOptions, compress_nsp, decompress_nsz},
-        container::ContainerEntry,
+        compress::{CompressOptions, compress_nsp, decompress_nsz, decompress_nsz_repaired},
+        container::{self, ContainerEntry},
         convert::game_info_preset_data,
+        native_fs,
+        native_xci::{self, XciSource},
+        ncz_integrity::{ExpectedNca, verify_decoded_ncz},
         split::sanitize_filename,
-        xci_output::{build_xci_verified, publish_verified_xci},
-        xcz::{XczOptions, compress_xci, decompress_xcz},
+        xci_output::{
+            build_xci_auto_verified, build_xci_native_sources_verified, build_xci_virtual_verified,
+            compress_xci_verified, publish_verified_xci,
+        },
+        xcz::{XczOptions, decompress_xcz, decompress_xcz_repaired},
     },
-    process::run_tool,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
-    ffi::OsString,
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -30,6 +40,19 @@ use std::{
 pub enum MergeFormat {
     Nsp,
     Xci,
+}
+
+impl MergeFormat {
+    /// Always derive the output suffix from the selected container and
+    /// compression flag, independent of the source package extension.
+    pub fn output_extension(self, compress_after: bool) -> &'static str {
+        match (self, compress_after) {
+            (Self::Nsp, false) => "nsp",
+            (Self::Nsp, true) => "nsz",
+            (Self::Xci, false) => "xci",
+            (Self::Xci, true) => "xcz",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -55,15 +78,107 @@ struct Candidate {
     cnmt: CnmtInfo,
 }
 
-/// Selected CNMT content remains in the owned temporary workspace while
-/// `emit` executes. The caller must finish writing its output inside that
-/// callback; retaining any paths after the callback returns is invalid.
-/// `prepared_base` is the decoded first input (XCI when the original was
-/// XCZ), allowing consumers to reuse it instead of decoding again.
+/// A selected merge member retains the byte region in its parent NSP/XCI/NSZ
+/// instead of creating group/item_00000 NCA copies. NCZ reconstruction is
+/// written directly into the staged secure partition when supported.
+#[derive(Clone, Debug)]
+struct DirectMergeMember {
+    name: String,
+    path: PathBuf,
+    offset: u64,
+    encoded_len: u64,
+    decoded_len: u64,
+    ncz: bool,
+    authenticated: Option<AuthenticatedMergeContent>,
+}
+
+#[derive(Clone, Debug)]
+struct AuthenticatedMergeContent {
+    sha256: [u8; 32],
+    title_id: String,
+}
+
+/// CNMT type 6 identifies delta fragments used while applying an incremental
+/// update. Many valid, distributable full-update NSPs deliberately omit those
+/// fragments while retaining their original signed CNMT. Never try to
+/// materialize absent fragments or rewrite the signed CNMT. When a fragment
+/// *is* present, include it and preserve the existing size/hash checks.
+/// All other content types remain required even if their files are missing.
+fn include_merge_content(content: &CnmtContent, sources: &[SourceInfo]) -> bool {
+    if content.content_type != 6 {
+        return true;
+    }
+    let wanted = format!("{}.nca", content.nca_id);
+    sources
+        .iter()
+        .any(|source| resolve_content_entry(&source.entries, &wanted).is_some())
+}
+
+/// NSL adapter: the selected files remain in the private workspace while
+/// the caller assembles and verifies its format-preserving gamecard output.
 pub struct SelectedMergeGroup<'a> {
     pub files: &'a [(String, PathBuf)],
     pub prepared_base: &'a Path,
     pub cancel: &'a AtomicBool,
+}
+
+/// Native-only application entry point. The scratch/resource directory is
+/// used for data and presets, never for finding or executing ROM utilities.
+pub fn merge_packages_selected_native(
+    inputs: &[PathBuf],
+    output_dir: &Path,
+    output_dir_explicit: bool,
+    resource_dir: &Path,
+    prod_keys: &Path,
+    keys: &mut KeySet,
+    options: &MergeOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+    emit: &mut dyn FnMut(SelectedMergeGroup<'_>) -> Result<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    merge_packages_impl(
+        inputs,
+        output_dir,
+        output_dir_explicit,
+        resource_dir,
+        Path::new(""),
+        prod_keys,
+        keys,
+        options,
+        cancel,
+        progress,
+        log,
+        Some(emit),
+    )
+}
+
+pub fn merge_packages_native(
+    inputs: &[PathBuf],
+    output_dir: &Path,
+    output_dir_explicit: bool,
+    resource_dir: &Path,
+    prod_keys: &Path,
+    keys: &mut KeySet,
+    options: &MergeOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<Vec<PathBuf>> {
+    merge_packages_impl(
+        inputs,
+        output_dir,
+        output_dir_explicit,
+        resource_dir,
+        Path::new(""),
+        prod_keys,
+        keys,
+        options,
+        cancel,
+        progress,
+        log,
+        None,
+    )
 }
 
 pub fn merge_packages_selected(
@@ -148,6 +263,8 @@ fn merge_packages_impl(
         inputs,
         temp.path(),
         options.decompression_threads,
+        (options.output_format == MergeFormat::Xci && emit.is_none()).then_some(&*keys),
+        Some((hactool, prod_keys)),
         cancel,
         log,
     )?;
@@ -156,26 +273,14 @@ fn merge_packages_impl(
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        // Merge always preserves the decompressed NCA's source header. A
-        // ticketless source can boot even when restoring its canonical Rights
-        // ID from CNMT makes it fail at runtime (whether or not a title key
-        // happens to be present). The archival repair policy is not suitable
-        // for an implicit launchability-preserving game update operation.
-        if original
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("nsz") || ext.eq_ignore_ascii_case("xcz"))
-        {
-            log("병합 원본의 NCA 헤더를 그대로 보존합니다 (Rights ID 강제 복원 없음)".to_owned());
-        }
-        let (entries, cnmts, legacy_partition_fallback) = discover_game_metadata(
-            path,
-            &temp.path().join(format!("metadata_{index}")),
-            hactool,
-            prod_keys,
-            cancel,
-        )
-        .with_context(|| format!("컨테이너 분석 실패: {}", path.display()))?;
+        let (entries, cnmts, legacy_partition_fallback) =
+            crate::ops::cnmt::discover_game_metadata_native(
+                path,
+                &temp.path().join(format!("metadata_{index}")),
+                prod_keys,
+                cancel,
+            )
+            .with_context(|| format!("컨테이너 분석 실패: {}", path.display()))?;
         if legacy_partition_fallback {
             log(format!(
                 "구형 XCI 파티션 배치 감지: {} — Update/DLC 메타데이터를 추가 탐색했습니다",
@@ -238,6 +343,16 @@ fn merge_packages_impl(
             bail!("작업이 중단되었습니다");
         }
         candidates.sort_by_key(|c| (meta_order(c.cnmt.meta_type), c.cnmt.title_id.clone()));
+        let missing_delta_fragments = candidates
+            .iter()
+            .flat_map(|candidate| &candidate.cnmt.contents)
+            .filter(|content| !include_merge_content(content, &sources))
+            .count();
+        if missing_delta_fragments > 0 {
+            log(format!(
+                "병합: 원본 패키지에 없는 선택적 Delta Fragment {missing_delta_fragments}개를 제외합니다 (실제 게임 NCA는 계속 검증)"
+            ));
+        }
         let group_dir = temp.path().join(format!("group_{group_index}"));
         fs::create_dir_all(&group_dir)?;
 
@@ -258,6 +373,7 @@ fn merge_packages_impl(
         fs::create_dir_all(&group_output_dir)?;
 
         let mut game_title = None;
+        let mut title_control_staged = false;
         if options.use_game_title
             && let Some(base) = candidates
                 .iter()
@@ -266,16 +382,42 @@ fn merge_packages_impl(
         {
             let source = &sources[base.source];
             if let Some(entry) = resolve_content_entry(&source.entries, &control_name) {
-                let control = group_dir.join("control.nca");
-                materialize_entry(&source.path, entry, &control, cancel)?;
-                game_title = get_title_from_control_nca(
-                    &control,
-                    hactool,
-                    prod_keys,
-                    &group_dir.join("title"),
-                    cancel,
-                )
-                .unwrap_or(None);
+                if options.output_format == MergeFormat::Xci
+                    && !entry.name.to_ascii_lowercase().ends_with(".ncz")
+                {
+                    game_title = try_title_from_native_region(
+                        source,
+                        entry,
+                        &group_dir.join("native_title"),
+                        keys,
+                        cancel,
+                    )
+                    .unwrap_or(None);
+                    if game_title.is_some() {
+                        log(
+                            "XCI 병합: 제목용 Control NCA도 원본 바이트 영역에서 직접 읽음"
+                                .to_owned(),
+                        );
+                    }
+                }
+                if game_title.is_none() {
+                    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+                    let title_dir = group_dir.join("native_title");
+                    if title_dir.exists() {
+                        fs::remove_dir_all(&title_dir)?;
+                    }
+                    let control = group_dir.join("control.nca");
+                    materialize_entry(&source.path, entry, &control, cancel)?;
+                    title_control_staged = true;
+                    game_title = get_title_from_control_nca(
+                        &control,
+                        hactool,
+                        prod_keys,
+                        &group_dir.join("title"),
+                        cancel,
+                    )
+                    .unwrap_or(None);
+                }
             }
         }
         let fallback = candidates
@@ -288,9 +430,61 @@ fn merge_packages_impl(
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "Merged".to_owned());
         let game_title = sanitize_filename(game_title.as_deref().unwrap_or(&fallback));
+        let tag = merge_content_tag(&candidates);
+        let base_name = match tag {
+            Some(tag) => sanitize_filename(&format!("[Merged] {game_title} {tag}")),
+            None => sanitize_filename(&format!("[Merged] {game_title}")),
+        };
+        let final_path = group_output_dir.join(format!(
+            "{base_name}.{}",
+            options
+                .output_format
+                .output_extension(options.compress_after)
+        ));
+        // A prior merged package can itself be an input, and an existing
+        // output may be a hard link to any source in this batch. The staged
+        // writers cannot detect that relationship after materialization.
+        ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
+
+        if options.output_format == MergeFormat::Xci && emit.is_none() {
+            let preset = game_info_preset_data(resource_dir)?;
+            if let Some(members) = plan_direct_xci_members(&candidates, &sources, &preset, cancel)?
+            {
+                let xci = group_dir.join(format!("{base_name}.xci"));
+                write_direct_merged_xci(&xci, &members, &preset, keys, cancel)?;
+                let ncz_count = members.iter().filter(|member| member.ncz).count();
+                log(format!(
+                    "XCI 병합: 원본 패키지 영역 직접 스트리밍 (콘텐츠 NCA 임시 추출 0개, 제목용 Control NCA 임시 {}, NCZ→XCI 직접 {ncz_count}개)",
+                    if title_control_staged { 1 } else { 0 }
+                ));
+                ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
+                if options.compress_after {
+                    compress_xci_verified(
+                        &xci,
+                        &final_path,
+                        keys,
+                        &XczOptions {
+                            level: options.compression.level,
+                            threads: options.compression.threads,
+                            block_mode: options.compression.block_mode,
+                            long_mode: options.compression.long_mode,
+                        },
+                        cancel,
+                        log,
+                    )?;
+                } else {
+                    publish_verified_xci(&xci, &final_path, cancel)?;
+                }
+                outputs.push(final_path);
+                progress(0.20 + 0.80 * (group_index + 1) as f32 / group_count as f32);
+                continue;
+            }
+            log("XCI 병합: 미지원 카드 등급/구성으로 기존 병합 경로 사용".to_owned());
+        }
 
         let mut files = Vec::<(String, PathBuf)>::new();
         let mut names = HashSet::<String>::new();
+        let mut selected_hashes = BTreeMap::<String, ([u8; 32], u64)>::new();
         for (candidate_index, candidate) in candidates.iter().enumerate() {
             let source = &sources[candidate.source];
             add_named_entry(
@@ -302,14 +496,22 @@ fn merge_packages_impl(
                 &mut names,
                 cancel,
             )?;
-            for content in &candidate.cnmt.contents {
-                // Type 6 is an optional download delta fragment and is not
-                // required to install or boot a materialized Update NCA set.
-                // Repacked NSPs often omit it even though CNMT lists it.
-                if content.content_type == 6 {
-                    continue;
-                }
+            for content in candidate
+                .cnmt
+                .contents
+                .iter()
+                .filter(|content| include_merge_content(content, &sources))
+            {
                 let wanted = format!("{}.nca", content.nca_id);
+                let key = wanted.to_ascii_lowercase();
+                if let Some((prior_hash, prior_size)) = selected_hashes.get(&key) {
+                    ensure!(
+                        *prior_hash == content.hash && *prior_size == content.size,
+                        "서로 다른 CNMT가 같은 콘텐츠에 다른 해시를 요구합니다: {wanted}"
+                    );
+                } else {
+                    selected_hashes.insert(key, (content.hash, content.size));
+                }
                 if !try_add_content(
                     &wanted,
                     candidate.source,
@@ -317,6 +519,10 @@ fn merge_packages_impl(
                     &group_dir,
                     &mut files,
                     &mut names,
+                    &candidate.cnmt.title_id,
+                    &content.hash,
+                    content.size,
+                    keys,
                     cancel,
                 )? {
                     bail!("병합 필수 콘텐츠 누락: {wanted}");
@@ -338,42 +544,42 @@ fn merge_packages_impl(
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         if let Some(emitter) = emit.as_deref_mut() {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("작업이 중단되었습니다");
-            }
-            // Keep the selected files and any decoded source-XCI alive for
-            // the entire callback. No second full-size merged NSP is built.
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             let produced = emitter(SelectedMergeGroup {
                 files: &files,
                 prepared_base: &sources[0].path,
                 cancel,
             })?;
-            if !produced.is_file() || fs::metadata(&produced)?.len() == 0 {
-                bail!("선택된 병합 콘텐츠로 만든 출력이 비어 있습니다");
-            }
-            log(format!(
-                "중간 NSP 없이 CNMT 선택 엔트리 전달: {base_id} ({}개)",
-                files.len()
-            ));
+            ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &produced)?;
+            ensure!(
+                produced.is_file() && fs::metadata(&produced)?.len() > 0,
+                "selected merge output is empty"
+            );
             outputs.push(produced);
             progress(0.20 + 0.80 * (group_index + 1) as f32 / group_count as f32);
             continue;
         }
-        let tag = merge_content_tag(&candidates);
-        let base_name = match tag {
-            Some(tag) => sanitize_filename(&format!("[Merged] {game_title} {tag}")),
-            None => sanitize_filename(&format!("[Merged] {game_title}")),
-        };
-        let intermediate_nsp = group_dir.join(format!("{base_name}.nsp"));
-        build_from_paths(&files, &intermediate_nsp)?;
-        log(format!(
-            "병합 패키지 구성 완료: {base_id} ({}개 엔트리)",
-            files.len()
-        ));
-
         let intermediate = match options.output_format {
-            MergeFormat::Nsp => intermediate_nsp,
+            MergeFormat::Nsp => {
+                let intermediate_nsp = group_dir.join(format!("{base_name}.nsp"));
+                let members = files
+                    .iter()
+                    .map(|(name, path)| (name.clone(), Pfs0Source::File(path.clone())))
+                    .collect::<Vec<_>>();
+                // Preserve cancellation during the final, potentially multi-GiB
+                // package copy instead of constructing an uncancellable writer.
+                build_from_sources(&members, &intermediate_nsp, cancel)?;
+                log(format!(
+                    "병합 NSP 구성 완료: {base_id} ({}개 엔트리)",
+                    files.len()
+                ));
+                intermediate_nsp
+            }
             MergeFormat::Xci => {
+                // A merged XCI is assembled directly from the selected NCA
+                // sources. Building an unused intermediate NSP first doubles
+                // its peak disk footprint and performs a full extra copy.
+                log("XCI 병합: 사용하지 않는 중간 NSP 생성 생략".to_owned());
                 let xci = group_dir.join(format!("{base_name}.xci"));
                 build_merged_xci(
                     &xci,
@@ -387,26 +593,24 @@ fn merge_packages_impl(
                 xci
             }
         };
-        let final_path = if options.compress_after {
+        ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
+        if options.compress_after {
             match options.output_format {
                 MergeFormat::Nsp => {
-                    let path = group_output_dir.join(format!("{base_name}.nsz"));
                     compress_nsp(
                         &intermediate,
-                        &path,
+                        &final_path,
                         keys,
                         &options.compression,
                         cancel,
                         &mut |_| {},
                         log,
                     )?;
-                    path
                 }
                 MergeFormat::Xci => {
-                    let path = group_output_dir.join(format!("{base_name}.xcz"));
-                    compress_xci(
+                    compress_xci_verified(
                         &intermediate,
-                        &path,
+                        &final_path,
                         keys,
                         &XczOptions {
                             level: options.compression.level,
@@ -415,30 +619,34 @@ fn merge_packages_impl(
                             long_mode: options.compression.long_mode,
                         },
                         cancel,
-                        &mut |_| {},
                         log,
                     )?;
-                    path
                 }
             }
         } else {
-            let ext = match options.output_format {
-                MergeFormat::Nsp => "nsp",
-                MergeFormat::Xci => "xci",
-            };
-            let path = group_output_dir.join(format!("{base_name}.{ext}"));
             if matches!(options.output_format, MergeFormat::Xci) {
-                publish_verified_xci(&intermediate, &path, cancel)?;
+                publish_verified_xci(&intermediate, &final_path, cancel)?;
             } else {
-                if path.exists() {
-                    fs::remove_file(&path)?;
-                }
-                move_file(&intermediate, &path)?;
+                publish_generated_file(&intermediate, &final_path, cancel)?;
             }
-            path
-        };
+        }
         outputs.push(final_path);
         progress(0.20 + 0.80 * (group_index + 1) as f32 / group_count as f32);
+    }
+    // A correct merge must never silently publish the other container type.
+    // Validate both optimized XCI streaming and the NSP/XCI fallback paths.
+    let expected_extension = options
+        .output_format
+        .output_extension(options.compress_after);
+    for path in &outputs {
+        ensure!(
+            path.extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case(expected_extension)),
+            "병합 결과 출력 포맷 불일치: .{} 요청, 실제 {}",
+            expected_extension,
+            path.display()
+        );
     }
     progress(1.0);
     Ok(outputs)
@@ -448,6 +656,8 @@ fn prepare_merge_inputs(
     inputs: &[PathBuf],
     temp_root: &Path,
     threads: usize,
+    direct_nsz_keys: Option<&KeySet>,
+    verification_tools: Option<(&Path, &Path)>,
     cancel: &AtomicBool,
     log: &mut dyn FnMut(String),
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
@@ -491,13 +701,47 @@ fn prepare_merge_inputs(
                     .to_ascii_lowercase();
                 match ext.as_str() {
                     "nsz" => {
+                        if direct_nsz_keys.is_some_and(|keys| {
+                            native_compressed_cnmts_readable(input, keys, cancel)
+                        }) {
+                            return Ok((input.clone(), input.clone()));
+                        }
                         let output = temp_root.join(format!("prepared_{index}.nsp"));
-                        decompress_nsz(input, &output, cancel, &mut |_| {}, &mut |_| {})?;
+                        if let Some((hactool, prod_keys)) = verification_tools {
+                            decompress_nsz_repaired(
+                                input,
+                                &output,
+                                hactool,
+                                prod_keys,
+                                cancel,
+                                &mut |_| {},
+                                &mut |_| {},
+                            )?;
+                        } else {
+                            decompress_nsz(input, &output, cancel, &mut |_| {}, &mut |_| {})?;
+                        }
                         Ok((input.clone(), output))
                     }
                     "xcz" => {
+                        if direct_nsz_keys.is_some_and(|keys| {
+                            native_compressed_cnmts_readable(input, keys, cancel)
+                        }) {
+                            return Ok((input.clone(), input.clone()));
+                        }
                         let output = temp_root.join(format!("prepared_{index}.xci"));
-                        decompress_xcz(input, &output, cancel, &mut |_| {}, &mut |_| {})?;
+                        if let Some((hactool, prod_keys)) = verification_tools {
+                            decompress_xcz_repaired(
+                                input,
+                                &output,
+                                hactool,
+                                prod_keys,
+                                cancel,
+                                &mut |_| {},
+                                &mut |_| {},
+                            )?;
+                        } else {
+                            decompress_xcz(input, &output, cancel, &mut |_| {}, &mut |_| {})?;
+                        }
                         Ok((input.clone(), output))
                     }
                     _ => Ok((input.clone(), input.clone())),
@@ -520,10 +764,362 @@ fn prepare_merge_inputs(
                     .and_then(|name| name.to_str())
                     .unwrap_or("prepared")
             ));
+        } else if original
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nsz") || ext.eq_ignore_ascii_case("xcz"))
+        {
+            log(format!(
+                "XCI 병합: 압축 입력 원본 컨테이너 직접 사용 (전체 NSP/XCI 사전 해제 없음): {}",
+                original.display()
+            ));
         }
         prepared.push((original, path));
     }
     Ok(prepared)
+}
+
+/// Use the original NSZ/XCZ package only when *all* CNMT sections can be
+/// read natively from its bounded PFS0/HFS0 regions. Compressed CNMT NCZ is
+/// reconstructed in bounded memory; oversized/unknown layouts retain the
+/// established decompression + repair path.
+/// Never mutate the original compressed input.
+fn native_compressed_cnmts_readable(input: &Path, keys: &KeySet, cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(entries) = container::list_entries(input, true) else {
+        return false;
+    };
+    let mut count = 0usize;
+    let mut names = HashSet::<String>::new();
+    for entry in &entries {
+        if !cnmt::is_cnmt_container_entry(&entry.name) {
+            continue;
+        }
+        let parsed = cnmt::read_cnmt_from_container_entry(input, entry, keys, cancel);
+        let Ok(info) = parsed else {
+            return false;
+        };
+        // Reject ambiguous duplicate .cnmt.nca and .cnmt.ncz entries. Both
+        // would map to the same output XCI filename.
+        if !names.insert(info.cnmt_nca_name.to_ascii_lowercase()) {
+            return false;
+        }
+        count += 1;
+    }
+    count != 0
+}
+
+/// Read a Control NCA directly from its byte range in NSP/XCI/NSZ. For
+/// supported RomFS, the title is available without any intermediate .nca.
+/// Unsupported/NCZ layouts keep the preexisting title-extraction fallback.
+fn try_title_from_native_region(
+    source: &SourceInfo,
+    entry: &ContainerEntry,
+    output_dir: &Path,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<Option<String>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    native_fs::unpack_nca_region(
+        &source.path,
+        entry.offset,
+        entry.size,
+        output_dir,
+        keys,
+        cancel,
+    )?;
+    let nacp = walkdir::WalkDir::new(output_dir.join("romfs"))
+        .into_iter()
+        .filter_map(|result| result.ok())
+        .find(|entry| {
+            entry.file_type().is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("control.nacp"))
+        })
+        .map(|entry| entry.into_path());
+    match nacp {
+        Some(path) => Ok(fs::read(path).ok().and_then(|data| parse_nacp_title(&data))),
+        None => Ok(None),
+    }
+}
+
+/// Inspect a single bounded PFS0/HFS0 entry before selecting it for direct
+/// output. The source remains opened read-only; a compressed NCZ's declared
+/// size is reconstructed from its bounded header, not guessed from its name.
+fn make_direct_merge_member(
+    name: &str,
+    source: &SourceInfo,
+    entry: &ContainerEntry,
+    authenticated: Option<AuthenticatedMergeContent>,
+) -> Result<DirectMergeMember> {
+    let metadata = fs::symlink_metadata(&source.path)?;
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "병합 입력 파일 형식이 비정상입니다: {}",
+        source.path.display()
+    );
+    ensure!(
+        entry
+            .offset
+            .checked_add(entry.size)
+            .is_some_and(|end| end <= metadata.len()),
+        "병합 원본 파일 범위 초과: {}",
+        entry.name
+    );
+    let ncz = entry.name.to_ascii_lowercase().ends_with(".ncz");
+    let decoded_len = if ncz {
+        let mut file = BufReader::new(File::open(&source.path)?);
+        reconstructed_nca_size(&mut file, entry.offset, entry.size)?
+    } else {
+        entry.size
+    };
+    Ok(DirectMergeMember {
+        name: name.to_owned(),
+        path: source.path.clone(),
+        offset: entry.offset,
+        encoded_len: entry.size,
+        decoded_len,
+        ncz,
+        authenticated,
+    })
+}
+
+/// Collect precisely the members chosen by the existing CNMT precedence
+/// algorithm without materializing any of the NCA/NCZ content. Same-named
+/// NCAs referenced with contradictory CNMT sizes/hashes are rejected.
+fn plan_direct_xci_members(
+    candidates: &[Candidate],
+    sources: &[SourceInfo],
+    preset: &[u8],
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<DirectMergeMember>>> {
+    let mut planned = BTreeMap::<String, DirectMergeMember>::new();
+    for candidate in candidates {
+        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+        let own = &sources[candidate.source];
+        let name = &candidate.cnmt.cnmt_nca_name;
+        let lower = name.to_ascii_lowercase();
+        if let std::collections::btree_map::Entry::Vacant(slot) = planned.entry(lower) {
+            let entry = resolve_content_entry(&own.entries, name)
+                .with_context(|| format!("병합 필수 CNMT NCA 누락: {name}"))?;
+            slot.insert(make_direct_merge_member(name, own, entry, None)?);
+        }
+        for content in candidate
+            .cnmt
+            .contents
+            .iter()
+            .filter(|content| include_merge_content(content, sources))
+        {
+            let name = format!("{}.nca", content.nca_id);
+            let lower = name.to_ascii_lowercase();
+            if let Some(prior) = planned.get(&lower) {
+                ensure!(
+                    prior.decoded_len == content.size
+                        && prior
+                            .authenticated
+                            .as_ref()
+                            .is_some_and(|verified| verified.sha256 == content.hash),
+                    "CNMT references conflicting content NCA: {name}"
+                );
+                continue;
+            }
+            let preferred = std::iter::once(candidate.source)
+                .chain((0..sources.len()).filter(|&index| index != candidate.source));
+            let (source, entry) = preferred
+                .filter_map(|i| {
+                    resolve_content_entry(&sources[i].entries, &name)
+                        .map(|entry| (&sources[i], entry))
+                })
+                .next()
+                .with_context(|| format!("병합 필수 콘텐츠 누락: {name}"))?;
+            let member = make_direct_merge_member(
+                &name,
+                source,
+                entry,
+                Some(AuthenticatedMergeContent {
+                    sha256: content.hash,
+                    title_id: candidate.cnmt.title_id.clone(),
+                }),
+            )?;
+            ensure!(
+                member.decoded_len == content.size,
+                "CNMT NCA length mismatch: {name}"
+            );
+            planned.insert(lower, member);
+        }
+        let tid = candidate.cnmt.title_id.to_ascii_lowercase();
+        let prefix = &tid[..16.min(tid.len())];
+        for entry in own.entries.iter().filter(|entry| {
+            let lower = entry.name.to_ascii_lowercase();
+            (lower.ends_with(".tik") || lower.ends_with(".cert")) && lower.starts_with(prefix)
+        }) {
+            let lower = entry.name.to_ascii_lowercase();
+            if let std::collections::btree_map::Entry::Vacant(slot) = planned.entry(lower) {
+                slot.insert(make_direct_merge_member(&entry.name, own, entry, None)?);
+            }
+        }
+    }
+    let members = planned.into_values().collect::<Vec<_>>();
+    let virtual_sources = members
+        .iter()
+        .map(|member| (member.name.clone(), member.decoded_len))
+        .collect::<Vec<_>>();
+    if !native_xci::supports_virtual_sources(&virtual_sources, preset)? {
+        return Ok(None);
+    }
+    Ok(Some(members))
+}
+
+/// Write a bounded package region and calculate the CNMT SHA-256 in the same
+/// pass. No second copy or entire NCA-sized heap allocation is required.
+fn write_merge_raw_member(
+    source: &DirectMergeMember,
+    out: &mut File,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let mut input = crate::atomic_file::open_stable_input(&source.path)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&input)?;
+    ensure!(
+        source
+            .offset
+            .checked_add(source.decoded_len)
+            .is_some_and(|end| end <= stamp.length),
+        "Merge source region outside package"
+    );
+    input.seek(SeekFrom::Start(source.offset))?;
+    let mut hasher = source.authenticated.as_ref().map(|_| Sha256::new());
+    let mut remaining = source.decoded_len;
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(remaining.clamp(1, 1024 * 1024) as usize)?;
+    while remaining != 0 {
+        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+        let take = remaining.min(scratch.len() as u64) as usize;
+        input.read_exact(&mut scratch[..take])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        out.write_all(&scratch[..take])?;
+        if let Some(digest) = hasher.as_mut() {
+            digest.update(&scratch[..take]);
+        }
+        remaining -= take as u64;
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if let (Some(hasher), Some(expected)) = (hasher, source.authenticated.as_ref()) {
+        let direct_hash_matches = hasher.finalize().as_slice() == expected.sha256;
+        ensure!(
+            direct_hash_matches
+                || validate_legacy_ticketless_nca_region_for_hash(
+                    &source.path,
+                    source.offset,
+                    source.decoded_len,
+                    &expected.title_id,
+                    &expected.sha256,
+                    keys,
+                    cancel,
+                )?,
+            "병합 원본 NCA CNMT SHA 불일치: {}",
+            source.name
+        );
+    }
+    crate::atomic_file::check_stable_input(&source.path, &input, &stamp)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    Ok(())
+}
+
+/// Stage36 native path: metadata and content bytes go from bounded NSP/XCI/
+/// NSZ source regions into the one private XCI staging file. A legacy header
+/// repair never writes to the original input. The HFS0 writer calculates its
+/// hashes only after the whole-NCA CNMT verification is finished.
+fn write_direct_merged_xci(
+    output: &Path,
+    members: &[DirectMergeMember],
+    preset: &[u8],
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let virtual_sources = members
+        .iter()
+        .map(|member| (member.name.clone(), member.decoded_len))
+        .collect::<Vec<_>>();
+    let expected_ncas = virtual_sources
+        .iter()
+        .filter(|(name, _)| name.to_ascii_lowercase().ends_with(".nca"))
+        .cloned()
+        .collect::<Vec<_>>();
+    ensure!(
+        build_xci_virtual_verified(
+            output,
+            &expected_ncas,
+            &virtual_sources,
+            preset,
+            cancel,
+            |index, out, _staged| {
+                ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+                let member = &members[index];
+                if member.ncz {
+                    let start = out.stream_position()?;
+                    let file = crate::atomic_file::open_stable_input(&member.path)?;
+                    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+                    ensure!(
+                        member
+                            .offset
+                            .checked_add(member.encoded_len)
+                            .is_some_and(|end| end <= stamp.length),
+                        "Merge NCZ region outside package"
+                    );
+                    let mut input = BufReader::with_capacity(
+                        member.encoded_len.clamp(1, 1024 * 1024) as usize,
+                        file,
+                    );
+                    let decoded = decompress_ncz_region_to_nca(
+                        &mut input,
+                        member.offset,
+                        member.encoded_len,
+                        out,
+                        cancel,
+                        |_, _| {},
+                    )?;
+                    ensure!(
+                        decoded == member.decoded_len,
+                        "병합 NCZ 복원 길이 불일치: {}",
+                        member.name
+                    );
+                    if let Some(authenticated) = &member.authenticated {
+                        verify_decoded_ncz(
+                            &mut input,
+                            member.offset,
+                            member.encoded_len,
+                            out,
+                            start,
+                            decoded,
+                            &ExpectedNca {
+                                hash: authenticated.sha256,
+                                size: member.decoded_len,
+                                title_id: Some(authenticated.title_id.clone()),
+                            },
+                            Some(keys),
+                            cancel,
+                        )
+                        .with_context(|| {
+                            format!("Merge NCZ verification failed: {}", member.name)
+                        })?;
+                    }
+                    crate::atomic_file::check_stable_input(&member.path, input.get_ref(), &stamp)?;
+                    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+                } else {
+                    write_merge_raw_member(member, out, keys, cancel)?;
+                }
+                Ok(())
+            },
+        )?,
+        "Native XCI merge was rejected after the supported-layout planning gate"
+    );
+    Ok(())
 }
 
 fn build_merged_xci(
@@ -535,20 +1131,14 @@ fn build_merged_xci(
     cancel: &AtomicBool,
     log: &mut dyn FnMut(String),
 ) -> Result<()> {
-    let temp = crate::workspace::temp_workspace("nsrp_merge_xci_")?;
-    let work_root = temp.path().join("work");
-    for partition in ["secure", "update", "normal"] {
-        fs::create_dir_all(work_root.join(partition))?;
-    }
-
     let file_map = files
         .iter()
         .map(|(name, path)| (name.to_ascii_lowercase(), (name, path)))
         .collect::<BTreeMap<_, _>>();
     let mut placed = HashSet::<String>::new();
+    let mut planned = Vec::<(String, String, PathBuf)>::new();
     for candidate in candidates {
         let partition = partition_for_meta(candidate.cnmt.meta_type);
-        let destination = work_root.join(partition);
         let mut required = candidate.cnmt.required_nca_names();
         let tid_prefix =
             candidate.cnmt.title_id[..16.min(candidate.cnmt.title_id.len())].to_ascii_lowercase();
@@ -568,45 +1158,80 @@ fn build_merged_xci(
             if !placed.insert(placement_key) {
                 continue;
             }
-            let target = destination.join(actual_name);
-            if fs::hard_link(source, &target).is_err() {
-                fs::copy(source, &target)?;
-            }
+            planned.push((
+                partition.to_owned(),
+                (*actual_name).clone(),
+                (*source).clone(),
+            ));
         }
     }
 
-    if fs::read_dir(work_root.join("secure"))?.next().is_none() {
+    if !planned
+        .iter()
+        .any(|(partition, _, _)| partition == "secure")
+    {
         bail!("XCI secure 파티션이 비었습니다");
     }
 
     let preset_data = game_info_preset_data(resource_dir)?;
-    fs::write(work_root.join("game_info.ini"), &preset_data)?;
-
-    let tool_dir = temp.path().join("tools");
-    fs::create_dir_all(&tool_dir)?;
-    let hacbuild_src = resource_dir.join("bin").join("hacbuild.exe");
-    let hacbuild = tool_dir.join("hacbuild.exe");
-    fs::copy(&hacbuild_src, &hacbuild).context("hacbuild.exe 복사 실패")?;
-    fs::write(tool_dir.join("game_info_preset.ini"), &preset_data)?;
-    fs::copy(prod_keys, tool_dir.join("keys.txt"))?;
-
     let expected_ncas = files
         .iter()
         .filter(|(name, _)| name.to_ascii_lowercase().ends_with(".nca"))
         .map(|(name, path)| Ok((name.clone(), fs::metadata(path)?.len())))
         .collect::<Result<Vec<_>>>()?;
-    build_xci_verified(output, &expected_ncas, cancel, |staged| {
-        let args = vec![
-            OsString::from("xci_auto"),
-            work_root.as_os_str().to_owned(),
-            staged.as_os_str().to_owned(),
-        ];
-        let tool = run_tool(&hacbuild, args, Some(&tool_dir), cancel)?;
-        if !tool.success() || !staged.is_file() {
-            bail!("XCI 빌드 실패: {}", tool.combined());
+    if planned
+        .iter()
+        .all(|(partition, _, _)| partition == "secure")
+    {
+        let direct_sources = planned
+            .iter()
+            .map(|(_, name, path)| {
+                Ok(XciSource {
+                    name: name.clone(),
+                    path: path.clone(),
+                    offset: 0,
+                    length: fs::metadata(path)?.len(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if build_xci_native_sources_verified(
+            output,
+            &expected_ncas,
+            &direct_sources,
+            &preset_data,
+            cancel,
+        )? {
+            log("XCI 병합: Rust 네이티브 빌더 (원본 NCA 직접 스트리밍)".to_owned());
+            log(format!("XCI 생성 완료: {}", output.display()));
+            return Ok(());
         }
-        Ok(())
-    })?;
+        bail!("지원하지 않는 XCI 프리셋 또는 카드 용량입니다. 기존 출력은 유지됩니다.");
+    }
+    // Multi-partition cards also use the native staged writer in every
+    // profile. The historical external builder is no longer required.
+    let temp = crate::workspace::temp_workspace("nsrp_merge_xci_")?;
+    let work_root = temp.path().join("work");
+    for partition in ["secure", "update", "normal"] {
+        fs::create_dir_all(work_root.join(partition))?;
+    }
+    for (partition, name, source) in &planned {
+        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+        let target = work_root.join(partition).join(name);
+        if fs::hard_link(source, &target).is_err() {
+            fs::copy(source, &target)?;
+        }
+    }
+    build_xci_auto_verified(
+        output,
+        &expected_ncas,
+        &work_root,
+        temp.path(),
+        resource_dir,
+        prod_keys,
+        &preset_data,
+        cancel,
+    )?;
+    log("XCI 병합: Rust 네이티브 빌더 사용".to_owned());
     log(format!("XCI 생성 완료: {}", output.display()));
     Ok(())
 }
@@ -677,8 +1302,9 @@ fn add_named_entry(
     names: &mut HashSet<String>,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    // The canonical CNMT .nca name can refer to a compressed .cnmt.ncz.
-    let entry = resolve_content_entry(entries, wanted)
+    let entry = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(wanted))
         .with_context(|| format!("필수 엔트리 누락: {wanted}"))?;
     let key = wanted.to_ascii_lowercase();
     if names.insert(key) {
@@ -696,6 +1322,10 @@ fn try_add_content(
     dir: &Path,
     files: &mut Vec<(String, PathBuf)>,
     names: &mut HashSet<String>,
+    title_id: &str,
+    expected_hash: &[u8; 32],
+    expected_size: u64,
+    keys: &KeySet,
     cancel: &AtomicBool,
 ) -> Result<bool> {
     if names.contains(&wanted.to_ascii_lowercase()) {
@@ -705,7 +1335,32 @@ fn try_add_content(
     for index in order {
         if let Some(entry) = resolve_content_entry(&sources[index].entries, wanted) {
             let path = dir.join(format!("item_{}", files.len()));
-            materialize_entry(&sources[index].path, entry, &path, cancel)?;
+            if entry.name.to_ascii_lowercase().ends_with(".ncz") {
+                crate::ops::ncz_integrity::materialize_entry_verified(
+                    &sources[index].path,
+                    entry,
+                    &path,
+                    Some(&ExpectedNca {
+                        hash: *expected_hash,
+                        size: expected_size,
+                        title_id: Some(title_id.to_owned()),
+                    }),
+                    Some(keys),
+                    cancel,
+                )
+                .with_context(|| format!("Merge NCZ verification failed: {wanted}"))?;
+            } else {
+                materialize_entry(&sources[index].path, entry, &path, cancel)?;
+                verify_fallback_merge_content(
+                    &path,
+                    wanted,
+                    title_id,
+                    expected_hash,
+                    expected_size,
+                    keys,
+                    cancel,
+                )?;
+            }
             names.insert(wanted.to_ascii_lowercase());
             files.push((wanted.to_owned(), path));
             return Ok(true);
@@ -714,28 +1369,55 @@ fn try_add_content(
     Ok(false)
 }
 
+/// The fallback NSP/XCI assembler must perform the same authentication as the
+/// direct XCI writer. A legacy rights-free header may be authenticated
+/// virtually against its original retail CNMT SHA but must not be rewritten.
+fn verify_fallback_merge_content(
+    path: &Path,
+    name: &str,
+    title_id: &str,
+    expected_hash: &[u8; 32],
+    expected_size: u64,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let len = fs::metadata(path)?.len();
+    ensure!(len == expected_size, "병합 NCA 크기 불일치: {name}");
+    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+    let mut remaining = len;
+    let mut digest = Sha256::new();
+    let mut scratch = vec![0u8; 1024 * 1024];
+    while remaining > 0 {
+        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+        let take = remaining.min(scratch.len() as u64) as usize;
+        reader.read_exact(&mut scratch[..take])?;
+        digest.update(&scratch[..take]);
+        remaining -= take as u64;
+    }
+    ensure!(
+        digest.finalize().as_slice() == expected_hash
+            || validate_legacy_ticketless_nca_region_for_hash(
+                path,
+                0,
+                len,
+                title_id,
+                expected_hash,
+                keys,
+                cancel,
+            )?,
+        "병합 NCA CNMT SHA 불일치: {name}"
+    );
+    Ok(())
+}
+
 fn materialize_entry(
     input: &Path,
     entry: &ContainerEntry,
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    if entry.name.to_ascii_lowercase().ends_with(".ncz") {
-        let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-        let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-        decompress_ncz_region_to_nca(
-            &mut source,
-            entry.offset,
-            entry.size,
-            &mut out,
-            cancel,
-            |_, _| {},
-        )?;
-        out.flush()?;
-        Ok(())
-    } else {
-        materialize_raw(input, entry, output, cancel)
-    }
+    crate::ops::ncz_integrity::materialize_entry_verified(input, entry, output, None, None, cancel)
+        .map(|_| ())
 }
 
 fn materialize_raw(
@@ -744,21 +1426,52 @@ fn materialize_raw(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-    source.seek(SeekFrom::Start(entry.offset))?;
-    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-    let mut remaining = entry.size;
-    let mut buf = vec![0u8; 8 * 1024 * 1024];
-    while remaining > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        let take = remaining.min(buf.len() as u64) as usize;
-        source.read_exact(&mut buf[..take])?;
-        out.write_all(&buf[..take])?;
-        remaining -= take as u64;
-    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "Merge output aliases source"
+    );
+    let mut source = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+    ensure!(
+        entry
+            .offset
+            .checked_add(entry.size)
+            .is_some_and(|end| end <= stamp.length),
+        "Merge source region outside package"
+    );
+    // A staging file may contain an encoded NCZ, not just a raw NCA.
+    // Copy the exact region without transforming it.
+    let parent = output.parent().context("Merge output directory missing")?;
+    let stage = tempfile::Builder::new()
+        .prefix("nsrp_merge_raw_")
+        .suffix(".partial")
+        .tempfile_in(parent)?;
+    let mut out = BufWriter::with_capacity(
+        entry.size.clamp(1, 2 * 1024 * 1024) as usize,
+        stage.reopen()?,
+    );
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(entry.size.clamp(1, 2 * 1024 * 1024) as usize)?;
+    crate::ops::compress::copy_plain_region(
+        &mut source,
+        entry.offset,
+        entry.size,
+        &mut out,
+        &mut scratch,
+        cancel,
+    )?;
     out.flush()?;
+    drop(out);
+    ensure!(
+        stage.as_file().metadata()?.len() == entry.size,
+        "Merge staging size mismatch"
+    );
+    crate::atomic_file::check_stable_input(input, &source, &stamp)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    // This is a private workspace intermediate; final output durability
+    // remains enforced by the package publisher.
+    stage.persist(output).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -771,44 +1484,467 @@ fn meta_order(value: ContentMetaType) -> u8 {
     }
 }
 
-fn move_file(src: &Path, dst: &Path) -> Result<()> {
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_rename_error) => {
-            fs::copy(src, dst)?;
-            fs::remove_file(src)?;
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::pfs0::Pfs0Index;
-    use sha2::Digest;
+    use crate::formats::hfs0;
+    use crate::formats::pfs0::{Pfs0Index, build_from_paths};
+    use crate::ops::cnmt::CnmtContent;
+    use crate::ops::cnmt::compressed_tests::fixture as encrypted_cnmt_fixture;
+    use std::collections::HashMap;
 
     #[test]
-    fn stage35_compressed_cnmt_is_materialized_as_selected_nca() -> Result<()> {
+    fn stage7500_merge_raw_staging_is_exact_and_preserves_previous_on_failure() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let fixture = crate::ops::cnmt::compressed_tests::fixture(temp.path(), false)?;
-        let original_sha = sha2::Sha256::digest(fs::read(&fixture.nsz)?);
-        let entries = crate::ops::container::list_entries(&fixture.nsz, true)?;
-        let mut files = Vec::new();
-        let mut names = HashSet::new();
-        add_named_entry(
-            &fixture.nsz,
-            &entries,
-            &fixture.meta_name,
-            temp.path(),
-            &mut files,
-            &mut names,
-            &AtomicBool::new(false),
+        let source = temp.path().join("encoded.nsz");
+        let data: Vec<u8> = (0..131072).map(|i| (i % 251) as u8).collect();
+        fs::write(&source, &data)?;
+        let output = temp.path().join("content.ncz");
+        let cancel = AtomicBool::new(false);
+        let mut entry = ContainerEntry {
+            name: "content.ncz".into(),
+            offset: 8192,
+            size: 32768,
+        };
+        materialize_raw(&source, &entry, &output, &cancel)?;
+        assert_eq!(fs::read(&output)?, data[8192..40960]);
+        let previous = fs::read(&output)?;
+        entry.size = u64::MAX;
+        assert!(materialize_raw(&source, &entry, &output, &cancel).is_err());
+        assert_eq!(fs::read(&output)?, previous);
+        entry.size = 32768;
+        cancel.store(true, Ordering::Relaxed);
+        assert!(materialize_raw(&source, &entry, &output, &cancel).is_err());
+        assert_eq!(fs::read(&output)?, previous);
+        cancel.store(false, Ordering::Relaxed);
+        assert!(materialize_raw(&source, &entry, &source, &cancel).is_err());
+        assert_eq!(fs::read(&source)?, data);
+        assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stage72_output_format_and_compression_extension_matrix() {
+        assert_eq!(MergeFormat::Nsp.output_extension(false), "nsp");
+        assert_eq!(MergeFormat::Nsp.output_extension(true), "nsz");
+        assert_eq!(MergeFormat::Xci.output_extension(false), "xci");
+        assert_eq!(MergeFormat::Xci.output_extension(true), "xcz");
+    }
+
+    #[test]
+    fn stage78_missing_delta_is_optional_but_missing_program_is_not() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source_path = temp.path().join("source.nsp");
+        fs::write(&source_path, vec![0u8; 0x2000])?;
+        let content = |id: &str, content_type: u8| CnmtContent {
+            hash: [0xAB; 32],
+            nca_id: id.to_owned(),
+            size: 0x400,
+            content_type,
+        };
+        let delta = content("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 6);
+        let program = content("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1);
+        let meta_name = "cccccccccccccccccccccccccccccccc.cnmt.nca";
+        let source = SourceInfo {
+            original: source_path.clone(),
+            path: source_path,
+            entries: vec![ContainerEntry {
+                name: meta_name.to_owned(),
+                offset: 0,
+                size: 0x400,
+            }],
+            cnmts: Vec::new(),
+        };
+        let mut sources = vec![source];
+        assert!(!include_merge_content(&delta, &sources));
+        assert!(include_merge_content(&program, &sources));
+
+        let mut candidate = Candidate {
+            source: 0,
+            cnmt: CnmtInfo {
+                cnmt_nca_name: meta_name.to_owned(),
+                title_id: "0100000000000800".to_owned(),
+                version: 1,
+                meta_type: ContentMetaType::Update,
+                required_system_version: 0,
+                contents: vec![delta.clone()],
+                raw: vec![],
+            },
+        };
+        let preset = include_bytes!("../../bin/game_info_preset.ini");
+        let cancel = AtomicBool::new(false);
+        assert!(plan_direct_xci_members(&[candidate.clone()], &sources, preset, &cancel).is_ok());
+
+        candidate.cnmt.contents.push(program);
+        assert!(plan_direct_xci_members(&[candidate], &sources, preset, &cancel).is_err());
+
+        sources[0].entries.push(ContainerEntry {
+            name: format!("{}.nca", delta.nca_id),
+            offset: 0x400,
+            size: delta.size,
+        });
+        assert!(include_merge_content(&delta, &sources));
+        Ok(())
+    }
+
+    /// Opt-in regression for a locally supplied ticketless NSZ split. It
+    /// reproduces the real base+update failure and the complete four-package
+    /// merge without embedding private files or credentials in the source.
+    #[test]
+    #[ignore = "Requires existing local split NSP files and an empty QA output directory"]
+    fn stage71_real_ticketless_split_roundtrip_merge() -> Result<()> {
+        let split_dir = PathBuf::from(
+            std::env::var_os("NSRP_MERGE_QA_SPLIT_DIR").context("Missing split QA fixture")?,
+        );
+        let output_root = PathBuf::from(
+            std::env::var_os("NSRP_MERGE_QA_OUTPUT").context("Missing QA output root")?,
+        );
+        let resource_dir = PathBuf::from(
+            std::env::var_os("NSRP_MERGE_QA_RESOURCES").context("Missing resource root")?,
+        );
+        let prod_keys =
+            PathBuf::from(std::env::var_os("NSRP_MERGE_QA_KEYS").context("Missing QA keys path")?);
+        let hactool = resource_dir.join("bin").join("native-only");
+        let mode = std::env::var("NSRP_MERGE_QA_MODE").context("Missing QA mode")?;
+        ensure!(
+            matches!(mode.as_str(), "xci" | "xcz2" | "xcz" | "nsz" | "nsp"),
+            "Invalid QA mode"
+        );
+        ensure!(
+            !output_root.exists(),
+            "Refusing to overwrite an existing QA result"
+        );
+        let files = fs::read_dir(&split_dir)?
+            .map(|e| e.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let choose = |tag: &str| -> Result<PathBuf> {
+            files
+                .iter()
+                .find(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .is_some_and(|s| s.to_string_lossy().contains(tag))
+                        && p.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("nsp"))
+                })
+                .cloned()
+                .with_context(|| format!("Missing split {tag} fixture"))
+        };
+        let mut inputs = vec![choose("[Base]")?, choose("[Update]")?];
+        if matches!(mode.as_str(), "xcz" | "nsz" | "nsp") {
+            let mut dlcs = files
+                .iter()
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .is_some_and(|s| s.to_string_lossy().contains("[DLC]"))
+                        && p.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("nsp"))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            dlcs.sort();
+            ensure!(dlcs.len() == 2, "Expected two DLC packages");
+            inputs.extend(dlcs);
+        }
+        let snapshots = inputs
+            .iter()
+            .map(|p| Ok((p.clone(), fs::metadata(p)?.len())))
+            .collect::<Result<Vec<_>>>()?;
+        let mut keys = KeySet::load_with_local_title_keys(&prod_keys)?;
+        let cancel = AtomicBool::new(false);
+        let opts = MergeOptions {
+            output_format: if matches!(mode.as_str(), "nsz" | "nsp") {
+                MergeFormat::Nsp
+            } else {
+                MergeFormat::Xci
+            },
+            compress_after: !matches!(mode.as_str(), "xci" | "nsp"),
+            use_game_title: true,
+            decompression_threads: 4,
+            compression: CompressOptions {
+                level: 3,
+                threads: 4,
+                block_mode: true,
+                long_mode: false,
+            },
+        };
+        let outputs = merge_packages(
+            &inputs,
+            &output_root,
+            true,
+            &resource_dir,
+            &hactool,
+            &prod_keys,
+            &mut keys,
+            &opts,
+            &cancel,
+            &mut |_| {},
+            &mut |line| println!("{line}"),
         )?;
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].0, fixture.meta_name);
-        assert_eq!(fs::read(&files[0].1)?, fixture.nca);
-        assert_eq!(sha2::Sha256::digest(fs::read(&fixture.nsz)?), original_sha);
+        ensure!(outputs.len() == 1, "Expected one merged output");
+        let output = &outputs[0];
+        ensure!(output.is_file() && fs::metadata(output)?.len() > 100_000);
+        let entries = container::list_entries(output, true)?;
+        let expected_cnmts = if matches!(mode.as_str(), "xci" | "xcz2") {
+            2
+        } else {
+            4
+        };
+        ensure!(
+            entries
+                .iter()
+                .filter(|entry| cnmt::is_cnmt_container_entry(&entry.name))
+                .count()
+                == expected_cnmts,
+            "Merged output must preserve every selected CNMT"
+        );
+        for (file, old_len) in snapshots {
+            ensure!(
+                fs::metadata(file)?.len() == old_len,
+                "Original fixture length changed"
+            );
+        }
+        println!(
+            "STAGE71_MERGE_PASS mode={mode} size={} cnmts={expected_cnmts} output={}",
+            fs::metadata(output)?.len(),
+            output.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage38_compressed_cnmt_direct_xci_merge_and_atomic_failure() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let preset = include_bytes!("../../bin/game_info_preset.ini");
+        for block in [false, true] {
+            let f = encrypted_cnmt_fixture(temp.path(), block)?;
+            assert!(native_compressed_cnmts_readable(&f.nsz, &f.keys, &cancel));
+            assert!(native_compressed_cnmts_readable(&f.xcz, &f.keys, &cancel));
+            let original_sha = Sha256::digest(fs::read(&f.nsz)?);
+            let work = temp.path().join(format!("prepared_work_{block}"));
+            fs::create_dir_all(&work)?;
+            let prepared = prepare_merge_inputs(
+                std::slice::from_ref(&f.nsz),
+                &work,
+                2,
+                Some(&f.keys),
+                None,
+                &cancel,
+                &mut |_| {},
+            )?;
+            assert_eq!(prepared[0], (f.nsz.clone(), f.nsz.clone()));
+            assert!(!work.join("prepared_0.nsp").exists());
+
+            let entries = container::list_entries(&f.nsz, true)?;
+            let meta_entry = entries
+                .iter()
+                .find(|entry| entry.name == "base.cnmt.ncz")
+                .context("Compressed metadata missing")?;
+            let info = cnmt::read_cnmt_from_container_entry(&f.nsz, meta_entry, &f.keys, &cancel)?;
+            let candidate = Candidate {
+                source: 0,
+                cnmt: info.clone(),
+            };
+            let source = SourceInfo {
+                original: f.nsz.clone(),
+                path: f.nsz.clone(),
+                entries: entries.clone(),
+                cnmts: vec![info],
+            };
+            let members = plan_direct_xci_members(
+                std::slice::from_ref(&candidate),
+                std::slice::from_ref(&source),
+                preset,
+                &cancel,
+            )?
+            .context("Supported Stage38 compressed CNMT was rejected")?;
+            assert_eq!(members.len(), 4);
+            assert!(members.iter().any(|m| m.name == f.meta_name && m.ncz));
+            assert!(members.iter().all(|m| m.path == f.nsz));
+
+            let merged = temp.path().join(format!("stage38_{block}.xci"));
+            write_direct_merged_xci(&merged, &members, preset, &f.keys, &cancel)?;
+            let leaf = hfs0::collect_leaf_entries(&merged, true)?;
+            assert_eq!(leaf.len(), 4);
+            for (name, offset, size) in &leaf {
+                let mut file = File::open(&merged)?;
+                file.seek(SeekFrom::Start(*offset))?;
+                let mut bytes = vec![0u8; *size as usize];
+                file.read_exact(&mut bytes)?;
+                if name == &f.meta_name {
+                    assert_eq!(bytes, f.nca);
+                } else {
+                    let source_path = f
+                        .content_paths
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .context("Unknown merged content")?;
+                    assert_eq!(bytes, fs::read(&source_path.1)?);
+                }
+            }
+            assert_eq!(Sha256::digest(fs::read(&f.nsz)?), original_sha);
+
+            let protected = temp.path().join(format!("prior_{block}.xci"));
+            fs::write(&protected, b"prior verified XCI must remain")?;
+            let aborted = AtomicBool::new(true);
+            assert!(
+                write_direct_merged_xci(&protected, &members, preset, &f.keys, &aborted).is_err()
+            );
+            assert_eq!(fs::read(&protected)?, b"prior verified XCI must remain");
+
+            // Corrupt the embedded content in a disposable copy, never the source.
+            let damaged = temp.path().join(format!("damaged_{block}.nsz"));
+            fs::copy(&f.nsz, &damaged)?;
+            let corrupt_entry = entries
+                .iter()
+                .find(|e| e.name == f.content_paths[0].0)
+                .context("Missing SHA-authenticated NCA")?;
+            let mut edit = fs::OpenOptions::new().write(true).open(&damaged)?;
+            edit.seek(SeekFrom::Start(corrupt_entry.offset + 0x200))?;
+            edit.write_all(b"tamper")?;
+            edit.flush()?;
+            let mut damaged_source = source;
+            damaged_source.path = damaged.clone();
+            damaged_source.original = damaged;
+            let damaged_members =
+                plan_direct_xci_members(&[candidate], &[damaged_source], preset, &cancel)?
+                    .context("Corrupted input should reach SHA verification")?;
+            assert!(
+                write_direct_merged_xci(&protected, &damaged_members, preset, &f.keys, &cancel)
+                    .is_err()
+            );
+            assert_eq!(fs::read(protected)?, b"prior verified XCI must remain");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage38_duplicate_plain_and_compressed_cnmt_disables_native_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let f = encrypted_cnmt_fixture(temp.path(), false)?;
+        let duplicate = temp.path().join("duplicate.nsz");
+        build_from_paths(
+            &[
+                (f.meta_name, f.nca_path),
+                ("base.cnmt.ncz".to_owned(), f.ncz_path),
+            ],
+            &duplicate,
+        )?;
+        assert!(!native_compressed_cnmts_readable(
+            &duplicate,
+            &f.keys,
+            &AtomicBool::new(false)
+        ));
+        Ok(())
+    }
+
+    /// Exercise the same selected-CNMT precedence as a real multi-source
+    /// game. The reference builder first copies four NCA payloads, while the
+    /// Stage36 writer reads their original NSP container ranges directly.
+    #[test]
+    fn stage36_multi_package_direct_xci_matches_reference_with_zero_nca_staging() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let mut sources = Vec::<SourceInfo>::new();
+        let mut candidates = Vec::<Candidate>::new();
+        let mut reference = Vec::<(String, PathBuf)>::new();
+        for i in 0..2u8 {
+            let title_id = if i == 0 {
+                "0100123456780000"
+            } else {
+                "0100123456780800"
+            };
+            let name = format!("{title_id}.cnmt.nca");
+            let meta = work.path().join(format!("meta_{i}"));
+            fs::write(&meta, vec![0x40 + i; 64 * 1024])?;
+            reference.push((name.clone(), meta.clone()));
+            let nca_id = format!("{:032x}", 0xdead_u32 + i as u32);
+            let content_name = format!("{nca_id}.nca");
+            let content_path = work.path().join(format!("content_{i}"));
+            let bytes = vec![0x90 + i; 640 * 1024];
+            let hash: [u8; 32] = Sha256::digest(&bytes).into();
+            fs::write(&content_path, &bytes)?;
+            reference.push((content_name.clone(), content_path.clone()));
+            let nsp = work.path().join(format!("source_{i}.nsp"));
+            build_from_paths(&[(name.clone(), meta), (content_name, content_path)], &nsp)?;
+            let mut candidate = candidate(
+                i as usize,
+                title_id,
+                if i == 0 {
+                    ContentMetaType::Base
+                } else {
+                    ContentMetaType::Update
+                },
+            );
+            candidate.cnmt.contents.push(CnmtContent {
+                hash,
+                nca_id,
+                size: bytes.len() as u64,
+                content_type: 1,
+            });
+            sources.push(SourceInfo {
+                original: nsp.clone(),
+                path: nsp.clone(),
+                entries: container::list_entries(&nsp, true)?,
+                cnmts: vec![candidate.cnmt.clone()],
+            });
+            candidates.push(candidate);
+        }
+        let preset = include_bytes!("../../bin/game_info_preset.ini");
+        let cancel = AtomicBool::new(false);
+        let planned = plan_direct_xci_members(&candidates, &sources, preset, &cancel)?
+            .context("Stage36 synthetic default card unexpectedly unsupported")?;
+        assert_eq!(planned.len(), 4);
+        assert!(planned.iter().all(|member| !member.ncz));
+        assert!(
+            planned
+                .iter()
+                .all(|member| !member.path.starts_with(work.path().join("group")))
+        );
+
+        let keys = KeySet {
+            prod: HashMap::new(),
+            title: HashMap::new(),
+        };
+        let direct = work.path().join("native_direct.xci");
+        write_direct_merged_xci(&direct, &planned, preset, &keys, &cancel)?;
+        let staged = work.path().join("reference_work");
+        for partition in ["secure", "normal", "update"] {
+            fs::create_dir_all(staged.join(partition))?;
+        }
+        for (name, path) in reference {
+            fs::copy(&path, staged.join("secure").join(name))?;
+        }
+        let baseline = work.path().join("native_staged.xci");
+        native_xci::build_default_xci(&baseline, &staged, &cancel)?;
+        let a = fs::read(&direct)?;
+        let b = fs::read(&baseline)?;
+        assert_eq!(a.len(), b.len());
+        assert_eq!(&a[0x100..], &b[0x100..]);
+        assert_eq!(hfs0::collect_leaf_entries(&direct, false)?.len(), 4);
+
+        // Source tampering is a fatal CNMT SHA failure, NOT a silent
+        // fallback or a truncation of the user's previous output.
+        let protected = work.path().join("user_previous.xci");
+        fs::write(&protected, b"keep the old verified output")?;
+        // Mutate the *embedded* NSP region, not the loose source file that
+        // was copied into the NSP earlier by the synthetic test fixture.
+        let name = format!("{}.nca", candidates[1].cnmt.contents[0].nca_id);
+        let entry = sources[1]
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .context("Missing synthetic content NCA")?;
+        let mut corrupted = fs::OpenOptions::new().write(true).open(&sources[1].path)?;
+        corrupted.seek(SeekFrom::Start(entry.offset + 0x100))?;
+        corrupted.write_all(&[0xfe])?;
+        corrupted.flush()?;
+        assert!(write_direct_merged_xci(&protected, &planned, preset, &keys, &cancel).is_err());
+        assert_eq!(fs::read(&protected)?, b"keep the old verified output");
+        let aborted = AtomicBool::new(true);
+        assert!(write_direct_merged_xci(&protected, &planned, preset, &keys, &aborted).is_err());
+        assert_eq!(fs::read(&protected)?, b"keep the old verified output");
         Ok(())
     }
 
@@ -833,6 +1969,101 @@ mod tests {
         assert_eq!(partition_for_meta(ContentMetaType::Update), "secure");
         assert_eq!(partition_for_meta(ContentMetaType::Dlc), "secure");
         assert_eq!(partition_for_meta(ContentMetaType::Other(0x90)), "secure");
+    }
+
+    #[test]
+    fn merge_rejects_original_and_cross_input_output_aliases() -> Result<()> {
+        use crate::crypto::nca_ctr_xcrypt_range;
+        use crate::formats::{ncz::NCZ_HEADER_SIZE, pfs0::Pfs0Index};
+        use std::io::Cursor;
+
+        let temp = tempfile::tempdir()?;
+        let fixture = encrypted_cnmt_fixture(temp.path(), false)?;
+        let base = temp.path().join("[Merged] Game [B+U131072].nsp");
+        fs::copy(&fixture.nsp, &base)?;
+
+        // Derive a valid synthetic update CNMT from the encrypted base
+        // fixture so the real multi-source merge reaches destination planning.
+        let mut update_meta = fixture.nca.clone();
+        let mut counter = [0u8; 16];
+        counter[..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        let section = &mut update_meta[NCZ_HEADER_SIZE..];
+        nca_ctr_xcrypt_range(section, &[0x42; 16], &counter, NCZ_HEADER_SIZE as u64)?;
+        let index = Pfs0Index::parse_reader(&mut Cursor::new(&*section), 0, section.len() as u64)?;
+        let cnmt = index
+            .entry("metadata.cnmt")
+            .context("Missing synthetic CNMT")?;
+        let at = (index.data_start + cnmt.offset) as usize;
+        section[at..at + 8].copy_from_slice(&0x0100_1234_5678_0800u64.to_le_bytes());
+        section[at + 8..at + 12].copy_from_slice(&131_072u32.to_le_bytes());
+        section[at + 0x0c] = 0x81;
+        nca_ctr_xcrypt_range(section, &[0x42; 16], &counter, NCZ_HEADER_SIZE as u64)?;
+        let meta_path = temp.path().join("update.cnmt.nca");
+        fs::write(&meta_path, update_meta)?;
+        let update = temp.path().join("update.nsp");
+        let members = std::iter::once(("update.cnmt.nca".to_owned(), meta_path))
+            .chain(fixture.content_paths.iter().cloned())
+            .collect::<Vec<_>>();
+        build_from_paths(&members, &update)?;
+        let prod_keys = temp.path().join("synthetic.keys");
+        fs::write(
+            &prod_keys,
+            fixture
+                .keys
+                .prod
+                .iter()
+                .map(|(name, bytes)| format!("{name} = {}", hex::encode(bytes)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let original_base = fs::read(&base)?;
+        let original_update = fs::read(&update)?;
+        let inputs = [base.clone(), update.clone()];
+        let mut keys = fixture.keys.clone();
+        for (output_format, compress_after) in [
+            (MergeFormat::Nsp, false),
+            (MergeFormat::Nsp, true),
+            (MergeFormat::Xci, false),
+            (MergeFormat::Xci, true),
+        ] {
+            let destination = temp.path().join(format!(
+                "[Merged] Game [B+U131072].{}",
+                output_format.output_extension(compress_after)
+            ));
+            if destination != base {
+                fs::hard_link(&update, &destination)?;
+            }
+            let error = merge_packages(
+                &inputs,
+                temp.path(),
+                true,
+                temp.path(),
+                &temp.path().join("no-tools"),
+                &prod_keys,
+                &mut keys,
+                &MergeOptions {
+                    output_format,
+                    compress_after,
+                    use_game_title: false,
+                    decompression_threads: 1,
+                    compression: CompressOptions::default(),
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("overwrite an input file"),
+                "{error:#}"
+            );
+            assert_eq!(fs::read(&base)?, original_base);
+            assert_eq!(fs::read(&update)?, original_update);
+            if destination != base {
+                assert_eq!(fs::read(destination)?, original_update);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -884,6 +2115,8 @@ mod tests {
             &[nsz.clone(), plain.clone()],
             &work,
             2,
+            None,
+            None,
             &cancel,
             &mut |line| logs.push(line),
         )?;

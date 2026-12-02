@@ -3,7 +3,8 @@
 //! Retains the original RomFS directory/file/hash tables and file names,
 //! relocates the file data, and rebuilds the NCA IVFC hash hierarchy.
 //! This avoids copying third-party NCA builders, but intentionally delegates
-//! new/deleted files, structural changes and oversized hash trees to hacpack.
+//! new/deleted files, structural changes and oversized hash trees to the
+//! independent Rust full NCA builder.
 
 use crate::{
     crypto::{nca_ctr_xcrypt_range, nca_xts_transform},
@@ -27,7 +28,7 @@ use std::{
 const FILE_ALIGNMENT: usize = 16;
 const SECTOR_SIZE: u64 = 0x200;
 
-/// A fixed-name Control RomFS can grow/shrink and be repacked without hacpack.
+/// A fixed-name Control RomFS can grow/shrink without an external packer.
 /// The source is read-only; output is atomically created and never overwritten.
 /// Returns the count of changed files; unchanged inputs are rejected to avoid
 /// needlessly changing their byte layout.
@@ -80,7 +81,11 @@ pub fn repack_control_resized(
     let fs_start = 0x400 + section.index * 0x200;
     let mut fs_header = header[fs_start..fs_start + 0x200].to_vec();
     ensure!(
-        (fs_header[2], fs_header[3], fs_header[4]) == (0, 3, 3) && &fs_header[8..12] == b"IVFC",
+        (fs_header[2], fs_header[3], fs_header[4]) == (0, 3, 3)
+            && &fs_header[8..12] == b"IVFC"
+            && fs_header[5] == 0
+            && fs_header[0x100..0x140].iter().all(|b| *b == 0)
+            && fs_header[0x148..0x200].iter().all(|b| *b == 0),
         "Unsupported Control IVFC layout"
     );
     let fs_hash_at = 0x280 + section.index * 0x20;

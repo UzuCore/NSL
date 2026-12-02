@@ -2,21 +2,25 @@
 //! Only the final, automatically cleaned temporary output is materialized.
 //! NCA/NCZ files and nested partitions are never staged separately.
 
-use super::{XczOptions, XczStats, collect_xci_ticket_keys, publish_xcz_output, replace_extension};
+use super::{XczOptions, XczStats, collect_xci_ticket_keys, replace_extension};
 use crate::{
     formats::{
-        hfs0::{self, Hfs0Index},
+        hfs0,
         nca::{NCA_NCZ_HEADER_SIZE, NczPlan, make_ncz_plan_from_reader},
-        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz},
+        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
     },
     keys::KeySet,
+    ops::ncz_integrity::{
+        ExpectedNca, ExpectedNcas, NczVerification, copy_raw_member_verified,
+        copy_raw_member_verified_with_progress, verify_decoded_ncz,
+    },
 };
 use anyhow::{Context, Result, bail};
 use byteorder::{LittleEndian, WriteBytesExt};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -66,30 +70,147 @@ fn sha256_range(
     Ok(digest.finalize().into())
 }
 
+struct RawMemberCheck<'a> {
+    offset: u64,
+    size: u64,
+    name: &'a str,
+    record: &'a ExpectedNca,
+}
+
+/// Copy an unchanged container in physical order. Only its known NCA
+/// regions are hashed; every prefix, gap and trailing byte stays intact.
+/// Exact verification needs one payload read and one output write, rather
+/// than rebuilding all partitions and then copying the original again.
+#[allow(clippy::too_many_arguments)]
+fn copy_unchanged_verified<R: Read + Seek, W: Read + Write + Seek>(
+    source: &mut R,
+    input_size: u64,
+    out: &mut W,
+    checks: &[RawMemberCheck<'_>],
+    keys: Option<&KeySet>,
+    scratch: &mut [u8],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<()> {
+    let mut previous_end = 0;
+    for check in checks {
+        let end = check
+            .offset
+            .checked_add(check.size)
+            .context("Unchanged XCI verification range overflow")?;
+        anyhow::ensure!(
+            check.offset >= previous_end && end <= input_size,
+            "Unchanged XCI verification ranges overlap or exceed source"
+        );
+        previous_end = end;
+    }
+    let mut direct = BufWriter::with_capacity(0, out);
+    let mut copied = 0u64;
+    for check in checks {
+        copy_raw_member_verified_with_progress(
+            source,
+            copied,
+            check.offset - copied,
+            &mut direct,
+            None,
+            None,
+            scratch,
+            cancel,
+            &mut |done, _| progress((copied + done) as f32 / input_size.max(1) as f32 * 0.99),
+        )?;
+        let result = copy_raw_member_verified_with_progress(
+            source,
+            check.offset,
+            check.size,
+            &mut direct,
+            Some(check.record),
+            keys,
+            scratch,
+            cancel,
+            &mut |done, _| progress((check.offset + done) as f32 / input_size.max(1) as f32 * 0.99),
+        )?;
+        if let Some(result) = result
+            && result != NczVerification::Exact
+        {
+            log(format!(
+                "Verified historical NCA: {} ({result:?})",
+                check.name
+            ));
+        }
+        copied = check.offset + check.size;
+    }
+    copy_raw_member_verified_with_progress(
+        source,
+        copied,
+        input_size - copied,
+        &mut direct,
+        None,
+        None,
+        scratch,
+        cancel,
+        &mut |done, _| progress((copied + done) as f32 / input_size.max(1) as f32 * 0.99),
+    )?;
+    direct.flush()?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transform_xci_streamed(
     input: &Path,
     output: &Path,
     mut compress: Option<(&mut KeySet, &XczOptions)>,
+    verification: Option<(&ExpectedNcas, Option<&KeySet>)>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<XczStats> {
-    let input_size = fs::metadata(input)?.len();
-    let (root, header_base) = hfs0::find_xci_root_with_header_base(input)?;
-    let output_parent = output.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(output_parent)?;
-    if output.exists() {
-        bail!(
-            "기존 XCZ/XCI 결과물을 덮어쓰지 않습니다: {}",
-            output.display()
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    anyhow::ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "XCI output aliases source"
+    );
+    let file = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let input_size = stamp.length;
+    let mut source = BufReader::with_capacity(COPY_BUFFER, file);
+    let (root, header_base) = hfs0::find_xci_root_from(&mut source, input_size, cancel)?;
+    let restore_inventory = if compress.is_none() {
+        Some(super::validated_restore_entries(
+            &mut source,
+            input_size,
+            &root,
+            cancel,
+        )?)
+    } else {
+        None
+    };
+    if let Some(inventory) = restore_inventory.as_ref()
+        && inventory.requires_recursive
+    {
+        return restore_recursive(
+            input,
+            output,
+            &mut source,
+            &stamp,
+            &root,
+            header_base,
+            inventory,
+            verification,
+            cancel,
+            progress,
+            log,
         );
     }
+    let output_parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(output_parent)?;
     let mut temporary = tempfile::Builder::new()
         .prefix("nsrp_xcz_stream_")
         .tempfile_in(output_parent)
         .context("XCI 스트리밍 출력 임시파일 생성 실패")?;
-    let mut source = BufReader::with_capacity(COPY_BUFFER, File::open(input)?);
     let mut scratch = vec![0u8; COPY_BUFFER];
     if let Some((keys, _)) = compress.as_mut() {
         collect_xci_ticket_keys(&mut source, input_size, &root, keys)?;
@@ -103,22 +224,93 @@ pub(super) fn transform_xci_streamed(
     // keys (or an XCZ can contain no NCZ). Rebuilding such a file would
     // normalize otherwise untouched headers, and then copying again would
     // waste multiple GiB of I/O. Inspect only the small nested headers first.
-    let (planned_changes, inspected_ncas) =
-        super::preflight_xci_change(&mut source, input_size, &root, &mut compress, cancel)?;
-    if !planned_changes {
-        let out = temporary.as_file_mut();
-        source.seek(SeekFrom::Start(0))?;
-        let mut copied = 0u64;
-        while copied < input_size {
+    let mut planned_changes = false;
+    let mut inspected_ncas = 0usize;
+    'partitions: for partition in &root.entries {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("작업이 중단되었습니다");
+        }
+        let Some(sub) = hfs0::read_child_partition(&mut source, &root, partition, input_size)?
+        else {
+            continue;
+        };
+        for entry in &sub.entries {
             if cancel.load(Ordering::Relaxed) {
                 bail!("작업이 중단되었습니다");
             }
-            let take = (input_size - copied).min(scratch.len() as u64) as usize;
-            source.read_exact(&mut scratch[..take])?;
-            out.write_all(&scratch[..take])?;
-            copied += take as u64;
-            progress(copied as f32 / input_size.max(1) as f32 * 0.99);
+            let lower = entry.name.to_ascii_lowercase();
+            if let Some((keys, _)) = compress.as_mut() {
+                if !lower.ends_with(".nca") {
+                    continue;
+                }
+                inspected_ncas += 1;
+                if entry.size < NCA_NCZ_HEADER_SIZE as u64 {
+                    continue;
+                }
+                let abs = sub
+                    .data_start
+                    .checked_add(entry.offset)
+                    .context("XCI NCA offset overflow")?;
+                let mut header = vec![0u8; NCA_NCZ_HEADER_SIZE];
+                source.seek(SeekFrom::Start(abs))?;
+                source.read_exact(&mut header)?;
+                if make_ncz_plan_from_reader(&mut source, abs, entry.size, &header, keys).is_ok() {
+                    planned_changes = true;
+                    break 'partitions;
+                }
+            } else if lower.ends_with(".ncz") {
+                planned_changes = true;
+                break 'partitions;
+            }
         }
+    }
+    if !planned_changes {
+        let mut raw_checks = Vec::new();
+        if let Some((expected, _)) = verification
+            && !expected.is_empty()
+        {
+            // Use the same bounded leaf traversal as CNMT discovery. Raw
+            // content inside a deeper HFS0 must not evade its known digest
+            // merely because the direct transformer keeps that partition.
+            for entry in restore_inventory
+                .as_ref()
+                .into_iter()
+                .flat_map(|i| &i.leaves)
+            {
+                if let Some((name, record)) =
+                    expected.get_key_value(&entry.name.to_ascii_lowercase())
+                {
+                    crate::ops::ncz_integrity::planned_decoded_size(
+                        &mut source,
+                        entry.offset,
+                        entry.size,
+                        false,
+                        Some(record),
+                        cancel,
+                    )?;
+                    raw_checks.push(RawMemberCheck {
+                        offset: entry.offset,
+                        size: entry.size,
+                        name,
+                        record,
+                    });
+                }
+            }
+        }
+        crate::disk_space::ensure_disk_space(output_parent, input_size)?;
+        let out = temporary.as_file_mut();
+        raw_checks.sort_unstable_by_key(|check| check.offset);
+        copy_unchanged_verified(
+            &mut source,
+            input_size,
+            out,
+            &raw_checks,
+            verification.and_then(|(_, keys)| keys),
+            &mut scratch,
+            cancel,
+            progress,
+            log,
+        )?;
         out.flush()?;
         if out.metadata()?.len() != input_size {
             bail!("Unchanged XCI copy size mismatch");
@@ -126,11 +318,21 @@ pub(super) fn transform_xci_streamed(
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        stats.output_size = publish_xcz_output(temporary, output)?;
+        out.sync_all()?;
+        crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+        crate::atomic_file::ensure_distinct_output([input], output)?;
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        temporary
+            .persist(output)
+            .context("Unchanged XCI atomic output persistence failed")?;
         stats.nca_count = inspected_ncas;
+        stats.output_size = fs::metadata(output)?.len();
         log("No NCA/NCZ was transformed; original XCI bytes preserved".to_owned());
         progress(1.0);
         return Ok(stats);
+    }
+    if let Some(inventory) = restore_inventory {
+        super::verify_opaque_restore_members(&mut source, &inventory, verification, cancel, log)?;
     }
     let payload = root.entries.iter().map(|e| e.size).sum::<u64>().max(1);
     let mut root_done = 0u64;
@@ -139,6 +341,56 @@ pub(super) fn transform_xci_streamed(
         .iter()
         .map(|entry| entry.name.clone())
         .collect::<Vec<_>>();
+    // The decoder knows every output extent before it writes. Reserve the
+    // exact nested HFS0 geometry (including the gamecard prefix) without
+    // retaining every block table or allocating any reconstructed payload.
+    let planned_root = if compress.is_none() {
+        let mut partition_sizes = Vec::with_capacity(root.entries.len());
+        for partition in &root.entries {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let size = match hfs0::read_child_partition(&mut source, &root, partition, input_size)?
+            {
+                Some(sub) if !sub.entries.is_empty() => {
+                    let mut names = Vec::with_capacity(sub.entries.len());
+                    let mut lengths = Vec::with_capacity(sub.entries.len());
+                    for entry in &sub.entries {
+                        let is_ncz = entry.name.to_ascii_lowercase().ends_with(".ncz");
+                        let name = if is_ncz {
+                            replace_extension(&entry.name, "nca")
+                        } else {
+                            entry.name.clone()
+                        };
+                        let expected =
+                            verification.and_then(|(map, _)| map.get(&name.to_ascii_lowercase()));
+                        lengths.push(crate::ops::ncz_integrity::planned_decoded_size(
+                            &mut source,
+                            sub.data_start
+                                .checked_add(entry.offset)
+                                .context("XCI entry offset overflow")?,
+                            entry.size,
+                            is_ncz,
+                            expected,
+                            cancel,
+                        )?);
+                        names.push(name);
+                    }
+                    hfs0::planned_stream_length(&names, &lengths, 0x200, 1)?
+                }
+                _ => partition.size,
+            };
+            partition_sizes.push(size);
+        }
+        let size = hfs0::planned_stream_length(&root_names, &partition_sizes, 0x200, 1)?;
+        crate::disk_space::ensure_disk_space(
+            output_parent,
+            root.base
+                .checked_add(size)
+                .context("XCI output length overflow")?,
+        )?;
+        Some(size)
+    } else {
+        None
+    };
     let out = temporary.as_file_mut();
     // Keep the gamecard prefix unchanged. Only the root HFS0 and the three
     // gamecard size/hash fields are rewritten, as in the legacy packager.
@@ -155,12 +407,7 @@ pub(super) fn transform_xci_streamed(
                 .data_start
                 .checked_add(partition.offset)
                 .context("XCI 파티션 오프셋 오버플로")?;
-            match Hfs0Index::read_partition_index(
-                &mut source,
-                partition_abs,
-                partition.size,
-                input_size,
-            )? {
+            match hfs0::read_child_partition(&mut source, &root, partition, input_size)? {
                 Some(sub) if !sub.entries.is_empty() => {
                     let mut plans = Vec::<Option<NczPlan>>::with_capacity(sub.entries.len());
                     let mut names = Vec::with_capacity(sub.entries.len());
@@ -215,7 +462,7 @@ pub(super) fn transform_xci_streamed(
                             let (_, options) = compress
                                 .as_ref()
                                 .context("NCZ plan present without compression options")?;
-                            write_nca_region_to_ncz(
+                            write_nca_region_to_ncz_unhashed(
                                 &mut source,
                                 file_abs,
                                 entry.size,
@@ -244,7 +491,8 @@ pub(super) fn transform_xci_streamed(
                         } else if compress.is_none()
                             && entry.name.to_ascii_lowercase().ends_with(".ncz")
                         {
-                            decompress_ncz_region_to_nca(
+                            let start = out.stream_position()?;
+                            let decoded = decompress_ncz_region_to_nca(
                                 &mut source,
                                 file_abs,
                                 entry.size,
@@ -264,8 +512,57 @@ pub(super) fn transform_xci_streamed(
                                     progress((overall / payload as f32) * 0.95);
                                 },
                             )?;
+                            if let Some((expected, keys)) = verification
+                                && let Some(record) =
+                                    expected.get(&names[entry_index].to_ascii_lowercase())
+                            {
+                                let result = verify_decoded_ncz(
+                                    &mut source,
+                                    file_abs,
+                                    entry.size,
+                                    out,
+                                    start,
+                                    decoded,
+                                    record,
+                                    keys,
+                                    cancel,
+                                )?;
+                                if result != NczVerification::Exact {
+                                    log(format!(
+                                        "Verified historical NCZ: {} ({result:?})",
+                                        entry.name
+                                    ));
+                                }
+                            }
                             stats.ncz_count += 1;
                             log(format!("NCZ 해제: {}", entry.name));
+                        } else if compress.is_none()
+                            && let Some((expected, keys)) = verification
+                            && let Some(record) =
+                                expected.get(&names[entry_index].to_ascii_lowercase())
+                        {
+                            // Reuse the shared verifier without adding a
+                            // second payload buffer to the direct writer.
+                            let mut direct = BufWriter::with_capacity(0, &mut *out);
+                            let result = copy_raw_member_verified(
+                                &mut source,
+                                file_abs,
+                                entry.size,
+                                &mut direct,
+                                Some(record),
+                                keys,
+                                &mut scratch,
+                                cancel,
+                            )?;
+                            direct.flush()?;
+                            if let Some(result) = result
+                                && result != NczVerification::Exact
+                            {
+                                log(format!(
+                                    "Verified historical NCA: {} ({result:?})",
+                                    entry.name
+                                ));
+                            }
                         } else {
                             copy_region(
                                 &mut source,
@@ -297,6 +594,10 @@ pub(super) fn transform_xci_streamed(
             Ok(())
         },
     )?;
+    anyhow::ensure!(
+        planned_root.is_none_or(|size| size == root_size),
+        "XCZ decoded HFS0 length differs from plan"
+    );
     let root_hash = sha256_range(out, root.base, root_size, &mut scratch, cancel)?;
     if let Some(base) = header_base {
         out.seek(SeekFrom::Start(base + 0x138))?;
@@ -332,16 +633,150 @@ pub(super) fn transform_xci_streamed(
         }
         log("No NCA/NCZ was transformed; original XCI bytes preserved".to_owned());
     }
-    // Publication must not clobber a result created by another job while
-    // this multi-gigabyte XCZ was being processed.
-    stats.output_size = publish_xcz_output(temporary, output)?;
+    // Persist replaces an existing target atomically. Do not remove the old
+    // output first: a failed rename (e.g. sharing violation) must leave it
+    // intact. Temporary output is deleted automatically on earlier errors.
+    out.sync_all()?;
+    crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+    crate::atomic_file::ensure_distinct_output([input], output)?;
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    temporary
+        .persist(output)
+        .context("XCI 결과파일 확정 실패")?;
+    stats.output_size = fs::metadata(output)?.len();
     progress(1.0);
     Ok(stats)
 }
 
+#[path = "xcz_recursive.rs"]
+mod recursive;
+pub(super) use recursive::restore_recursive;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_verified_copy_preserves_gaps_and_reads_each_source_byte_once() -> Result<()> {
+        use std::io::{self, Cursor};
+
+        struct CountedReader {
+            inner: Cursor<Vec<u8>>,
+            bytes: usize,
+        }
+        impl Read for CountedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let count = self.inner.read(buffer)?;
+                self.bytes += count;
+                Ok(count)
+            }
+        }
+        impl Seek for CountedReader {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(position)
+            }
+        }
+
+        let title = "01006d901dbc6800";
+        let mut keys = KeySet::default();
+        keys.prod.insert("header_key".into(), (0..32u8).collect());
+        let mut plain = vec![0u8; crate::formats::nca::NCA_XTS_HEADER_SIZE];
+        plain[0x200..0x204].copy_from_slice(b"NCA3");
+        plain[0x206] = 1;
+        plain[0x300..0x340].fill(0x44);
+        let mut raw = plain.clone();
+        crate::crypto::nca_xts_transform(&mut raw, keys.prod_key("header_key").unwrap(), true)?;
+        let mut retail = plain;
+        retail[0x230..0x238].copy_from_slice(&hex::decode(title)?);
+        retail[0x23f] = 1;
+        retail[0x300..0x340].fill(0);
+        crate::crypto::nca_xts_transform(&mut retail, keys.prod_key("header_key").unwrap(), true)?;
+        let body: Vec<u8> = (0..64 * 1024 + 13).map(|i| (i % 251) as u8).collect();
+        raw.extend_from_slice(&body);
+        retail.extend_from_slice(&body);
+        let another = vec![0x37u8; 8193];
+        let prefix = [0xa5u8; 37];
+        let mut input = prefix.to_vec();
+        input.extend_from_slice(&raw);
+        input.extend_from_slice(b"alignment gap");
+        let second_at = input.len() as u64;
+        input.extend_from_slice(&another);
+        input.extend_from_slice(b"unrelated original tail");
+        let second = ExpectedNca {
+            hash: Sha256::digest(&another).into(),
+            size: another.len() as u64,
+            title_id: None,
+        };
+        for historical in [false, true] {
+            let first = ExpectedNca {
+                hash: Sha256::digest(if historical { &retail } else { &raw }).into(),
+                size: raw.len() as u64,
+                title_id: Some(title.into()),
+            };
+            let checks = [
+                RawMemberCheck {
+                    offset: prefix.len() as u64,
+                    size: raw.len() as u64,
+                    name: "first.nca",
+                    record: &first,
+                },
+                RawMemberCheck {
+                    offset: second_at,
+                    size: another.len() as u64,
+                    name: "second.nca",
+                    record: &second,
+                },
+            ];
+            let mut source = CountedReader {
+                inner: Cursor::new(input.clone()),
+                bytes: 0,
+            };
+            let mut output = Cursor::new(Vec::new());
+            let cancel = AtomicBool::new(false);
+            let mut values = Vec::new();
+            let mut logs = Vec::new();
+            copy_unchanged_verified(
+                &mut source,
+                input.len() as u64,
+                &mut output,
+                &checks,
+                Some(&keys),
+                &mut [0u8; 509],
+                &cancel,
+                &mut |value| values.push(value),
+                &mut |line| logs.push(line),
+            )?;
+            assert_eq!(output.into_inner(), input);
+            assert_eq!(source.bytes, input.len());
+            assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
+            assert_eq!(values.last().copied(), Some(0.99));
+            assert_eq!(!logs.is_empty(), historical);
+
+            source.inner.set_position(0);
+            source.bytes = 0;
+            let mut output = Cursor::new(Vec::new());
+            assert!(
+                copy_unchanged_verified(
+                    &mut source,
+                    input.len() as u64,
+                    &mut output,
+                    &checks,
+                    Some(&keys),
+                    &mut [0u8; 509],
+                    &cancel,
+                    &mut |value| {
+                        if value > 0.2 {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    },
+                    &mut |_| {},
+                )
+                .is_err()
+            );
+            assert!(source.bytes < input.len());
+        }
+        Ok(())
+    }
 
     #[test]
     fn unmodified_xci_xcz_roundtrip_retains_noncanonical_gamecard_header() -> Result<()> {
@@ -371,6 +806,7 @@ mod tests {
             &input,
             &compressed,
             Some((&mut keys, &XczOptions::default())),
+            None,
             &cancel,
             &mut |_| {},
             &mut |_| {},
@@ -382,6 +818,7 @@ mod tests {
         let stats = transform_xci_streamed(
             &compressed,
             &restored,
+            None,
             None,
             &cancel,
             &mut |_| {},

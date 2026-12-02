@@ -1,13 +1,10 @@
 use crate::ops::title_support::*;
 use crate::{
-    formats::{
-        nca::decrypt_header,
-        pfs0::{Pfs0Index, build_from_paths},
-    },
+    formats::pfs0::{Pfs0Index, Pfs0Source, build_from_sources},
     keys::KeySet,
     ops::{
         cnmt::{
-            ContentMetaType, base_title_id, discover_game_metadata, extract_and_parse_cnmts,
+            ContentMetaType, discover_game_metadata, extract_and_parse_cnmts,
             extract_control_romfs, resolve_content_entry,
         },
         compress::{
@@ -17,13 +14,11 @@ use crate::{
         native_control_resize, native_repack,
         xcz::{XczOptions, compress_xci},
     },
-    process::run_tool,
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    ffi::OsString,
     fs::{self, File},
-    io::{BufReader, Read},
+    io::BufReader,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -105,7 +100,6 @@ pub fn patch_title(
     output_dir: &Path,
     resource_dir: &Path,
     hactool: &Path,
-    hacpack: &Path,
     prod_keys: &Path,
     keys: &mut KeySet,
     patch: &TitlePatch,
@@ -201,13 +195,6 @@ pub fn patch_title(
     }
     progress(0.35);
 
-    let mut header = vec![0u8; 0xC00];
-    File::open(&control_path)?.read_exact(&mut header)?;
-    let key_generation = decrypt_header(&header, keys)
-        .map(|i| i.key_generation)
-        .unwrap_or(1)
-        .max(1);
-    let base_tid = base_title_id(&base.title_id)?;
     let repack = temp.path().join("repack_control");
     fs::create_dir_all(&repack)?;
     let native_out = repack.join("native_control.nca");
@@ -249,44 +236,11 @@ pub fn patch_title(
             native_out
         }
         Err(reason) => {
-            // Repacking icons or changing the size of a RomFS file requires
-            // a complete filesystem rebuild. Preserve the original fallback.
-            let _ = fs::remove_file(&native_out);
-            log(format!(
-                "Control NCA 네이티브 재패킹 미지원({reason:#}) — 전체 빌더 사용"
-            ));
-            let args = vec![
-                OsString::from("-k"),
-                prod_keys.as_os_str().to_owned(),
-                OsString::from("--type"),
-                OsString::from("nca"),
-                OsString::from("--ncatype"),
-                OsString::from("control"),
-                OsString::from("--titleid"),
-                OsString::from(base_tid.clone()),
-                OsString::from("--keygeneration"),
-                OsString::from(key_generation.to_string()),
-                OsString::from("--romfsdir"),
-                romfs.as_os_str().to_owned(),
-                OsString::from("-o"),
-                repack.as_os_str().to_owned(),
-            ];
-            let packed = run_tool(hacpack, args, Some(temp.path()), cancel)?;
-            let output = fs::read_dir(&repack)?
-                .filter_map(|e| e.ok())
-                .find(|e| {
-                    e.path()
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.eq_ignore_ascii_case("nca"))
-                        .unwrap_or(false)
-                })
-                .map(|e| e.path())
-                .with_context(|| format!("Control NCA 재빌드 실패: {}", packed.combined()))?;
-            if !packed.success() {
-                bail!("Control NCA 재빌드 실패: {}", packed.combined());
-            }
-            output
+            // No external packer: if every native path rejects an unusual
+            // NCA, do not modify the original or an existing output file.
+            return Err(reason).context(
+                "Control NCA의 Rust 재패킹을 완료하지 못했습니다. 지원하지 않는 NCA 형상이므로 기존 결과물은 보존합니다",
+            );
         }
     };
     progress(0.50);
@@ -299,43 +253,43 @@ pub fn patch_title(
         .context("CNMT Control 콘텐츠 위치를 찾지 못했습니다")?;
     cnmt_data[row..row + 0x20].copy_from_slice(&new_hash);
     cnmt_data[row + 0x20..row + 0x30].copy_from_slice(new_id);
-    cnmt_data[row + 0x30..row + 0x36].copy_from_slice(&new_size.to_le_bytes()[..6]);
-    let new_meta = patch_cnmt_nca(
-        &meta_path,
-        &base.raw,
-        &cnmt_data,
-        hactool,
-        prod_keys,
-        None,
-        temp.path(),
-        cancel,
-    )?;
+    anyhow::ensure!(
+        new_size < (1u64 << 40),
+        "Control content exceeds CNMT size field"
+    );
+    cnmt_data[row + 0x30..row + 0x35].copy_from_slice(&new_size.to_le_bytes()[..5]);
+    let new_meta = patch_cnmt_nca(&meta_path, &base.raw, &cnmt_data, keys, temp.path(), cancel)?;
     progress(0.64);
 
-    let staging = temp.path().join("staging");
-    fs::create_dir_all(&staging)?;
-    let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(&normalized)?);
-    let mut paths = Vec::<(String, PathBuf)>::new();
-    for (i, entry) in index.entries.iter().enumerate() {
+    // Keep the private normalized snapshot, but stream its unchanged
+    // entries straight into the new package instead of materializing a
+    // second complete tree of NCA files.
+    let mut paths = Vec::<(String, Pfs0Source)>::new();
+    for entry in &index.entries {
         if entry.name.eq_ignore_ascii_case(&base.cnmt_nca_name)
             || entry.name.eq_ignore_ascii_case(&control_name)
         {
             continue;
         }
-        let path = staging.join(format!("copy_{i}"));
-        copy_region(
-            &mut source,
-            index.data_start + entry.offset,
-            entry.size,
-            &path,
-            cancel,
-        )?;
-        paths.push((entry.name.clone(), path));
+        paths.push((
+            entry.name.clone(),
+            Pfs0Source::Region {
+                container: normalized.clone(),
+                offset: index
+                    .data_start
+                    .checked_add(entry.offset)
+                    .context("PFS0 offset overflow")?,
+                size: entry.size,
+            },
+        ));
     }
-    paths.push((format!("{}.nca", hex::encode(new_id)), new_control));
-    paths.push((base.cnmt_nca_name.clone(), new_meta));
+    paths.push((
+        format!("{}.nca", hex::encode(new_id)),
+        Pfs0Source::File(new_control),
+    ));
+    paths.push((base.cnmt_nca_name.clone(), Pfs0Source::File(new_meta)));
     let patched_nsp = temp.path().join("patched.nsp");
-    build_from_paths(&paths, &patched_nsp)?;
+    build_from_sources(&paths, &patched_nsp, cancel)?;
     progress(0.82);
 
     let original_stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("NSRP");
@@ -377,7 +331,9 @@ fn normalize_to_nsp(
         .to_ascii_lowercase();
     match ext.as_str() {
         "nsp" => {
-            fs::copy(input, output)?;
+            let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
+            let size = source.get_ref().metadata()?.len();
+            copy_region(&mut source, 0, size, output, cancel)?;
             progress(1.0);
         }
         "nsz" => decompress_nsz_repaired(input, output, hactool, prod_keys, cancel, progress, log)?,
@@ -423,7 +379,7 @@ fn finalize_same_format(
     match original_ext {
         "nsp" => {
             let out = output_dir.join(format!("{base}.nsp"));
-            move_file(patched_nsp, &out)?;
+            move_file(patched_nsp, &out, cancel)?;
             progress(1.0);
             Ok(out)
         }
@@ -447,7 +403,10 @@ fn finalize_same_format(
             Ok(out)
         }
         "xcz" => {
-            let temp_xci = output_dir.join(format!(".{base}.tmp.xci"));
+            let staging = tempfile::Builder::new()
+                .prefix("nsrp_title_xcz_")
+                .tempdir_in(output_dir)?;
+            let temp_xci = staging.path().join("intermediate.xci");
             build_xci_from_nsp(patched_nsp, &temp_xci, resource_dir, prod_keys, cancel, log)?;
             progress(0.90);
             let out = output_dir.join(format!("{base}.xcz"));
@@ -465,7 +424,6 @@ fn finalize_same_format(
                 &mut |p| progress(0.90 + p * 0.10),
                 log,
             );
-            let _ = fs::remove_file(&temp_xci);
             result?;
             Ok(out)
         }

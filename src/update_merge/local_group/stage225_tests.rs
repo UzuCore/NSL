@@ -76,6 +76,29 @@ fn package(root: &Path, id: u64, kind: u8, version: u32) -> Result<PathBuf> {
 }
 
 #[test]
+fn native_core_scans_synthetic_package_without_writing() -> Result<()> {
+    use nsrp_core::{keys::KeySet, ops::cnmt::scan_native_cnmts};
+    let root = tempfile::tempdir()?;
+    let key_path = root.path().join("prod.keys");
+    fs::write(
+        &key_path,
+        format!(
+            "header_key = {}\n",
+            (0..32u8).map(|b| format!("{b:02x}")).collect::<String>()
+        ),
+    )?;
+    let path = package(root.path(), BASE, 0x80, 42)?;
+    let original = fs::read(&path)?;
+    let keys = KeySet::load(&key_path, None)?;
+    let results = scan_native_cnmts(&path, &keys, &std::sync::atomic::AtomicBool::new(false))?;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].title_id, format!("{BASE:016X}"));
+    assert_eq!(results[0].version, 42);
+    assert_eq!(fs::read(&path)?, original);
+    Ok(())
+}
+
+#[test]
 fn stage205_group_boundaries_recover_preserve_and_reject_collision() -> Result<()> {
     let root = tempfile::tempdir()?;
     let key = root.path().join("prod.keys");

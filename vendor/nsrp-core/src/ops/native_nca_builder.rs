@@ -4,22 +4,45 @@
 //! normal AES-CTR/unencrypted sections with IVFC RomFS and SHA256 PFS0.
 //! A fully extracted BKTR update RomFS can be flattened to a standard
 //! AES-CTR IVFC section, including bounded multi-leaf compression indexes.
-//! Sparse, deep-root compressed storage and skip-layer-hash NCAs still fail
-//! closed to the existing builder. Nintendo signatures cannot be re-issued.
+//! Qualified authenticated skip-layer RomFS/indirect layouts can also
+//! be normalized to standard CTR. Unknown storage fails closed without
+//! altering existing output. Nintendo signatures cannot be re-issued.
+
+#[cfg(test)]
+#[path = "native_nca_builder_stage62_tests.rs"]
+mod stage62_tests;
 
 use crate::{
-    crypto::{nca_ctr_xcrypt_range, nca_xts_transform},
+    crypto::{nca_ctr_xcrypt_range, nca_xts_transform, nca_xts_transform_range},
     formats::{
-        bktr::{collect_relocations_from_reader, verify_patch_metadata_integrity},
-        nca::{NCA_XTS_HEADER_SIZE, NcaSection, decrypt_header, derive_section_key},
+        bktr::{
+            collect_from_reader, collect_plain_indirect, collect_relocations_from_reader,
+            plain_indirect_extent, supports_skip_hash_indirect, verify_patch_metadata_integrity,
+        },
+        nca::{
+            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, derive_section_key, derive_xts_section_key,
+            read_extraction_header,
+        },
         pfs0::{Pfs0Index, build_from_paths},
     },
     keys::KeySet,
     ops::{
-        native_compressed::validate_compressed_bktr_layout,
-        native_meta::SectionReader,
-        native_repack::{IvfcLevel, ivfc_levels},
-        native_romfs::{RomfsBuildStats, build_romfs},
+        native_compressed::{
+            CompressedBktrReader, encode_storage,
+            validate_compressed_bktr_layout_after_verified_patch,
+            validate_standalone_compressed_layout,
+        },
+        native_fs::select_verified_program_exefs,
+        native_meta::{
+            SectionReader, partitionfs_integrity_required, skip_hash_romfs_prefix,
+            supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
+        },
+        native_repack::{IvfcLevel, ivfc_levels, verify_ivfc_reader},
+        native_romfs::build_romfs,
+        native_sparse::{
+            header_after_sparse, sparse_physical_extent, supports_sparse_rebuild,
+            validate_region_for_read,
+        },
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -134,7 +157,9 @@ fn validate_bktr_compression(header: &[u8], virtual_size: u64) -> Result<bool> {
     if compression.iter().all(|byte| *byte == 0) {
         return Ok(false);
     }
-    let _ = validate_compressed_bktr_layout(header, virtual_size)?;
+    // The only production caller has already authenticated the patch's
+    // metadata SHA and the complete lookup IVFC tree before this rebuild.
+    let _ = validate_compressed_bktr_layout_after_verified_patch(header, virtual_size)?;
     let levels = ivfc_levels(header, virtual_size)?;
     ensure!(!levels.is_empty(), "compressed BKTR IVFC level missing");
     Ok(true)
@@ -146,7 +171,7 @@ fn flattened_bktr_header(header: &[u8]) -> Vec<u8> {
     // The newly materialized full section instead uses ordinary AES-CTR (3).
     // Keep the original CTR nonce and IVFC geometry, but remove both trees
     // and the obsolete compression mapping over the IVFC data level.
-    result[4] = 3;
+    result[4] = if header[4] == 1 { 1 } else { 3 };
     result[5] = 0;
     result[0x100..0x140].fill(0);
     result[0x178..0x1a0].fill(0);
@@ -171,8 +196,115 @@ fn stream_copy<R: Read, W: Write>(
     Ok(())
 }
 
+/// Copy and hash a data layer in bounded sequential windows. An existing
+/// child level is read from the staged section; a new data image is copied
+/// and hashed in the same pass. IVFC pads the final block, PFS0 does not.
+#[allow(clippy::too_many_arguments)]
+fn hash_layer_batches(
+    output: &mut File,
+    mut source: Option<&mut File>,
+    child_start: u64,
+    child_size: u64,
+    block: usize,
+    parent_start: u64,
+    pad_final: bool,
+    cancel: &AtomicBool,
+) -> Result<[u8; 32]> {
+    ensure!(
+        block.is_power_of_two()
+            && if pad_final {
+                (0x200..=COPY_BUFFER).contains(&block)
+            } else {
+                crate::ops::native_meta::supports_partitionfs_hash_block(block as u64)
+            },
+        "Unsupported hash layer block size"
+    );
+    let count = child_size.div_ceil(block as u64);
+    if block > COPY_BUFFER {
+        // PFS0 hashes use the actual final-block length, unlike IVFC.
+        // Copy/hash large blocks using one reusable bounded buffer.
+        let mut data = vec![0u8; COPY_BUFFER];
+        let mut master = Sha256::new();
+        for index in 0..count {
+            check(cancel)?;
+            let relative = index * block as u64;
+            let mut left = (child_size - relative).min(block as u64);
+            output.seek(SeekFrom::Start(
+                child_start
+                    .checked_add(relative)
+                    .context("Hash layer data position overflow")?,
+            ))?;
+            let mut leaf = Sha256::new();
+            while left != 0 {
+                check(cancel)?;
+                let n = left.min(data.len() as u64) as usize;
+                if let Some(input) = source.as_mut() {
+                    input.read_exact(&mut data[..n])?;
+                    output.write_all(&data[..n])?;
+                } else {
+                    output.read_exact(&mut data[..n])?;
+                }
+                leaf.update(&data[..n]);
+                left -= n as u64;
+            }
+            let hash = leaf.finalize();
+            output.seek(SeekFrom::Start(
+                parent_start
+                    .checked_add(index * 32)
+                    .context("Hash layer parent position overflow")?,
+            ))?;
+            output.write_all(&hash)?;
+            master.update(hash);
+        }
+        return Ok(master.finalize().into());
+    }
+    let per_batch = (COPY_BUFFER / block).max(1) as u64;
+    let capacity = count.min(per_batch) as usize;
+    let mut data = vec![0u8; capacity * block];
+    let mut hashes = vec![0u8; capacity * 32];
+    let mut digest = Sha256::new();
+    let mut index = 0u64;
+    while index < count {
+        check(cancel)?;
+        let blocks = (count - index).min(per_batch) as usize;
+        let padded = blocks * block;
+        let relative = index * block as u64;
+        let n = (child_size - relative).min(padded as u64) as usize;
+        let at = child_start
+            .checked_add(relative)
+            .context("Hash layer data position overflow")?;
+        if let Some(input) = source.as_mut() {
+            input.read_exact(&mut data[..n])?;
+            output.seek(SeekFrom::Start(at))?;
+            output.write_all(&data[..n])?;
+        } else {
+            output.seek(SeekFrom::Start(at))?;
+            output.read_exact(&mut data[..n])?;
+        }
+        if pad_final {
+            data[n..padded].fill(0);
+        }
+        let covered = if pad_final { padded } else { n };
+        for (i, bytes) in data[..covered].chunks(block).enumerate() {
+            check(cancel)?;
+            hashes[i * 32..i * 32 + 32].copy_from_slice(&Sha256::digest(bytes));
+        }
+        let hash_bytes = &hashes[..blocks * 32];
+        output.seek(SeekFrom::Start(
+            parent_start
+                .checked_add(index * 32)
+                .context("Hash layer parent position overflow")?,
+        ))?;
+        output.write_all(hash_bytes)?;
+        digest.update(hash_bytes);
+        index += blocks as u64;
+    }
+    Ok(digest.finalize().into())
+}
+
 fn write_ivfc_hashes(
     output: &mut File,
+    image: &mut File,
     header: &mut [u8],
     levels: &[IvfcLevel],
     cancel: &AtomicBool,
@@ -186,17 +318,17 @@ fn write_ivfc_hashes(
             count.checked_mul(32).is_some_and(|v| v <= parent_size),
             "IVFC hash overflow"
         );
-        let mut buffer = vec![0u8; block as usize];
-        for index in 0..count {
-            check(cancel)?;
-            buffer.fill(0);
-            let read_size = usize::try_from(block.min(child_size - index * block))?;
-            output.seek(SeekFrom::Start(child_start + index * block))?;
-            output.read_exact(&mut buffer[..read_size])?;
-            let hash = Sha256::digest(&buffer);
-            output.seek(SeekFrom::Start(parent_start + index * 32))?;
-            output.write_all(&hash)?;
-        }
+        let source = (child_index == levels.len() - 1).then_some(&mut *image);
+        hash_layer_batches(
+            output,
+            source,
+            child_start,
+            child_size,
+            block as usize,
+            parent_start,
+            true,
+            cancel,
+        )?;
     }
     let (start, length, _) = levels[0];
     let mut digest = Sha256::new();
@@ -257,17 +389,14 @@ fn rebuild_romfs_section(
         .create_new(true)
         .open(destination)?;
     section.set_len(total)?;
-    let last = *levels.last().context("missing RomFS image level")?;
-    section.seek(SeekFrom::Start(last.0))?;
     let mut src = File::open(image)?;
-    stream_copy(&mut src, &mut section, last.1, cancel)?;
     let mut header = original.to_vec();
     for (index, (off, len, _)) in levels.iter().enumerate() {
         let at = 0x18 + index * 0x18;
         set64(&mut header, at, *off);
         set64(&mut header, at + 8, *len);
     }
-    write_ivfc_hashes(&mut section, &mut header, &levels, cancel)?;
+    write_ivfc_hashes(&mut section, &mut src, &mut header, &levels, cancel)?;
     section.flush()?;
     Ok(header)
 }
@@ -284,7 +413,7 @@ fn rebuild_exefs_section(
     );
     let block = u32::from_le_bytes(original[0x28..0x2c].try_into()?);
     ensure!(
-        block.is_power_of_two() && (0x200..=0x100000).contains(&block),
+        crate::ops::native_meta::supports_partitionfs_hash_block(u64::from(block)),
         "unsupported ExeFS hash block"
     );
     let mut header = original.to_vec();
@@ -293,6 +422,10 @@ fn rebuild_exefs_section(
         .div_ceil(u64::from(block))
         .checked_mul(32)
         .context("ExeFS hash table overflow")?;
+    ensure!(
+        hash_length <= 16 * 1024 * 1024,
+        "ExeFS hash table exceeds native readback limit"
+    );
     let pfs_start = aligned(hash_length, SECTOR)?;
     let total = aligned(
         pfs_start
@@ -307,31 +440,18 @@ fn rebuild_exefs_section(
         .create_new(true)
         .open(destination)?;
     output.set_len(total)?;
-    output.seek(SeekFrom::Start(pfs_start))?;
-    stream_copy(&mut File::open(image)?, &mut output, length, cancel)?;
-    let mut buffer = vec![0u8; block as usize];
-    for index in 0..length.div_ceil(u64::from(block)) {
-        check(cancel)?;
-        let take = usize::try_from((length - index * u64::from(block)).min(u64::from(block)))?;
-        buffer.fill(0);
-        output.seek(SeekFrom::Start(pfs_start + index * u64::from(block)))?;
-        output.read_exact(&mut buffer[..take])?;
-        // Unlike IVFC, SHA-256 PFS0 hashes only the remaining bytes in the
-        // final block (NCA hierarchical SHA256 has full_block=false).
-        let hash = Sha256::digest(&buffer[..take]);
-        output.seek(SeekFrom::Start(index * 32))?;
-        output.write_all(&hash)?;
-    }
-    let mut hash_table = Sha256::new();
-    let mut remaining = hash_length;
-    output.seek(SeekFrom::Start(0))?;
-    while remaining > 0 {
-        let take = usize::try_from(remaining.min(buffer.len() as u64))?;
-        output.read_exact(&mut buffer[..take])?;
-        hash_table.update(&buffer[..take]);
-        remaining -= take as u64;
-    }
-    header[0x08..0x28].copy_from_slice(&hash_table.finalize());
+    let mut src = File::open(image)?;
+    let digest = hash_layer_batches(
+        &mut output,
+        Some(&mut src),
+        pfs_start,
+        length,
+        block as usize,
+        0,
+        false,
+        cancel,
+    )?;
+    header[0x08..0x28].copy_from_slice(&digest);
     set64(&mut header, 0x30, 0);
     set64(&mut header, 0x38, hash_length);
     set64(&mut header, 0x40, pfs_start);
@@ -377,6 +497,9 @@ fn original_is_exefs(
     section: &NcaSection,
     fs_header: &[u8],
     key: Option<[u8; 16]>,
+    info: &NcaInfo,
+    keys: &KeySet,
+    cancel: &AtomicBool,
 ) -> Result<bool> {
     let at = u64::from_le_bytes(fs_header[0x40..0x48].try_into()?);
     let size = u64::from_le_bytes(fs_header[0x48..0x50].try_into()?);
@@ -384,12 +507,39 @@ fn original_is_exefs(
         at.checked_add(size).is_some_and(|end| end <= section.size),
         "PFS0 section outside NCA"
     );
-    let mut reader = SectionReader::new(source, 0, section, key);
-    let index = Pfs0Index::parse_reader(&mut reader, at, size)?;
-    Ok(index
-        .entries
-        .iter()
-        .any(|e| matches!(e.name.as_str(), "main" | "main.npdm" | "rtld")))
+    let mut reader = if section.encryption_type == 2 {
+        SectionReader::new_verified_xts_partition(source, 0, section, info, keys, Some(cancel))?
+    } else {
+        SectionReader::new(source, 0, section, key)
+    };
+    let hash_at = 0x280 + section.index * 32;
+    let authenticated = if fs_header[0x2c..0x30] == 2u32.to_le_bytes() {
+        partitionfs_integrity_required(fs_header, &info.decrypted_header[hash_at..hash_at + 32])?
+    } else {
+        // Preserve historical fixtures without a declared layer count.
+        // They never qualify for empty-partition support.
+        false
+    };
+    let index = if authenticated {
+        if section.encryption_type != 2 {
+            verify_partitionfs_hashes(&mut reader, fs_header, section.size, Some(cancel))?;
+        }
+        if fs_header[0x178..0x1a0].iter().any(|b| *b != 0) {
+            let mut logical =
+                CompressedBktrReader::open_standalone(reader, fs_header, section.size)?;
+            let length = logical.logical_size();
+            Pfs0Index::parse_verified_partition(&mut logical, 0, length)?
+        } else {
+            Pfs0Index::parse_verified_partition(&mut reader, at, size)?
+        }
+    } else {
+        Pfs0Index::parse_reader(&mut reader, at, size)?
+    };
+    Ok(index.entries.iter().any(|e| {
+        ["main", "main.npdm", "rtld", "sdk"]
+            .iter()
+            .any(|n| e.name.eq_ignore_ascii_case(n))
+    }))
 }
 
 fn copy_nca_section(
@@ -432,6 +582,21 @@ fn copy_nca_section(
 /// Full rebuild of standard Program or Control sections, including a fully
 /// materialized BKTR update RomFS. Unrecognized storage is rejected before
 /// any result becomes externally visible.
+/// Determine whether the Program's RomFS trees must be kept separate.
+pub(crate) fn needs_indexed_program_rebuild(source: &Path, keys: &KeySet) -> Result<bool> {
+    let mut input = crate::atomic_file::open_stable_input(source)?;
+    let mut header = [0; NCA_XTS_HEADER_SIZE];
+    input.read_exact(&mut header)?;
+    let info = crate::formats::nca::read_extraction_header(&header, keys)?;
+    Ok(info.content_type == 0
+        && info
+            .sections
+            .iter()
+            .filter(|s| info.decrypted_header[0x402 + s.index * 0x200] == 0)
+            .count()
+            > 1)
+}
+
 pub fn repack_nca(
     source: &Path,
     modified_romfs: Option<&Path>,
@@ -440,8 +605,50 @@ pub fn repack_nca(
     keys: &KeySet,
     cancel: &AtomicBool,
 ) -> Result<NcaRebuildStats> {
+    repack_nca_impl(
+        source,
+        modified_romfs,
+        None,
+        modified_exefs,
+        output,
+        keys,
+        cancel,
+    )
+}
+
+/// The caller has fully authenticated and extracted the independent
+/// base/patch overlays into a private indexed tree. Never merge their
+/// contents into a single RomFS. Only slots 1 and 2 are qualified.
+pub(crate) fn repack_nca_indexed(
+    source: &Path,
+    indexed_root: &Path,
+    modified_exefs: Option<&Path>,
+    output: &Path,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<NcaRebuildStats> {
+    repack_nca_impl(
+        source,
+        None,
+        Some(indexed_root),
+        modified_exefs,
+        output,
+        keys,
+        cancel,
+    )
+}
+
+fn repack_nca_impl(
+    source: &Path,
+    modified_romfs: Option<&Path>,
+    indexed_root: Option<&Path>,
+    modified_exefs: Option<&Path>,
+    output: &Path,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<NcaRebuildStats> {
     ensure!(
-        modified_romfs.is_some() || modified_exefs.is_some(),
+        modified_romfs.is_some() || indexed_root.is_some() || modified_exefs.is_some(),
         "No filesystem input provided"
     );
     ensure!(
@@ -451,45 +658,160 @@ pub fn repack_nca(
     let parent = output.parent().context("NCA output has no parent")?;
     fs::create_dir_all(parent)?;
     ensure!(source != output, "NCA source equals output");
-    let mut input = File::open(source)?;
-    let nca_size = input.metadata()?.len();
+    let mut input = crate::atomic_file::open_stable_input(source)?;
+    let source_stamp = crate::atomic_file::SourceStamp::capture(&input)?;
+    let nca_size = source_stamp.length;
     ensure!(
         (NCA_XTS_HEADER_SIZE as u64..=MAX_OUTPUT).contains(&nca_size),
         "NCA source exceeds safety limit"
     );
     let mut encrypted_header = [0u8; NCA_XTS_HEADER_SIZE];
     input.read_exact(&mut encrypted_header)?;
-    let info = decrypt_header(&encrypted_header, keys)?;
+    ensure!(
+        &encrypted_header[0x200..0x204] != b"NCA3",
+        "Native writer requires encrypted NCA3 input"
+    );
+    let info = read_extraction_header(&encrypted_header, keys)?;
+    ensure!(
+        &info.decrypted_header[0x200..0x204] == b"NCA3",
+        "Native writer requires NCA3"
+    );
     ensure!(
         matches!(info.content_type, 0 | 2),
         "Native builder supports only Program/Control NCAs"
     );
     ensure!(!info.sections.is_empty(), "NCA has no sections");
+    validate_region_for_read(&info, nca_size)?;
     let mut sections = info.sections.clone();
     sections.sort_by_key(|s| s.offset);
+    if let Some(root) = indexed_root {
+        let slots = sections
+            .iter()
+            .filter(|s| info.decrypted_header[0x402 + s.index * 0x200] == 0)
+            .map(|s| (s.index, s.encryption_type))
+            .collect::<HashSet<_>>();
+        ensure!(
+            info.content_type == 0
+                && (slots == HashSet::from([(1usize, 4u8), (2, 4)])
+                    || slots == HashSet::from([(1usize, 4u8), (2, 1)]))
+                && sections.len() == 3
+                && sections
+                    .iter()
+                    .any(|s| s.index == 0 && info.decrypted_header[0x402] == 1),
+            "Indexed rebuild requires the qualified dual-overlay Program layout"
+        );
+        for index in [1, 2] {
+            ensure!(
+                root.join(format!("romfs-section{index}")).is_dir(),
+                "Missing verified indexed RomFS tree"
+            );
+        }
+    }
+    // Independently qualified Program layouts: slot 0 ExeFS, optional
+    // slot 1 RomFS, and slot 2 companion PFS. A mapped section can live
+    // at a different physical offset. Authenticate every partition before
+    // any edited result is written, including untouched RomFS data.
+    let slots = sections.iter().map(|s| s.index).collect::<HashSet<_>>();
+    let sparse_patch = modified_romfs.is_some()
+        && indexed_root.is_none()
+        && crate::ops::native_sparse::supports_sparse_patch_exefs(&info, nca_size);
+    let sparse_program = sparse_patch
+        || (info.content_type == 0
+            && indexed_root.is_none()
+            && ((slots == HashSet::from([0, 2]) && modified_romfs.is_none())
+                || slots == HashSet::from([0, 1])
+                || slots == HashSet::from([0, 1, 2]))
+            && sections.iter().all(|s| {
+                let at = 0x400 + s.index * 0x200;
+                let fs = &info.decrypted_header[at..at + 0x200];
+                let integrity = if s.index == 1 {
+                    fs[2..4] == [0, 3] && fs[0xc8..0xe8].iter().any(|&b| b != 0)
+                } else {
+                    fs[2..4] == [1, 2]
+                };
+                integrity
+                    && matches!(s.encryption_type, 1 | 3)
+                    && fs[5] == 0
+                    && fs[0x100..0x140].iter().all(|&b| b == 0)
+                    && fs[0x1a0..0x200].iter().all(|&b| b == 0)
+                    && (fs[0x178..0x1a0].iter().all(|&b| b == 0)
+                        || sparse_physical_extent(fs, s, &info, nca_size).is_some())
+            })
+            && sections.iter().any(|s| {
+                let at = 0x400 + s.index * 0x200;
+                sparse_physical_extent(&info.decrypted_header[at..at + 0x200], s, &info, nca_size)
+                    .is_some()
+            }));
+    let mut physical_extents = Vec::with_capacity(sections.len());
     let mut prior_end = NCA_XTS_HEADER_SIZE as u64;
     let mut bktr_logical_sizes = [None::<u64>; 4];
     for section in &sections {
+        let off = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[off..off + 0x200];
+        let sparse_control = info.content_type == 2
+            && modified_romfs.is_some()
+            && (fs[2], fs[3]) == (0, 3)
+            && supports_sparse_rebuild(fs, section, &info, nca_size);
+        let mapped =
+            sparse_program && sparse_physical_extent(fs, section, &info, nca_size).is_some();
+        if sparse_program {
+            physical_extents.push(if mapped {
+                sparse_physical_extent(fs, section, &info, nca_size)
+                    .context("Sparse PFS extent unavailable")?
+            } else {
+                (section.offset, section.offset + section.size)
+            });
+        }
         ensure!(
             section.offset >= prior_end
                 && section.offset.is_multiple_of(SECTOR)
                 && section.size.is_multiple_of(SECTOR)
-                && section
-                    .offset
-                    .checked_add(section.size)
-                    .is_some_and(|end| end <= nca_size),
+                && (sparse_control
+                    || mapped
+                    || section
+                        .offset
+                        .checked_add(section.size)
+                        .is_some_and(|end| end <= nca_size)),
             "NCA section boundaries invalid"
         );
-        prior_end = section.offset + section.size;
-        let off = 0x400 + section.index * 0x200;
-        let fs = &info.decrypted_header[off..off + 0x200];
+        prior_end = if sparse_control {
+            nca_size
+        } else {
+            section.offset + section.size
+        };
         let normal = matches!(section.encryption_type, 1 | 3)
             && matches!((fs[2], fs[3]), (0, 3) | (1, 2))
             && fs[0x100..0x140].iter().all(|value| *value == 0)
-            && fs[0x148..0x1d0].iter().all(|value| *value == 0);
-        let flatten_bktr = section.encryption_type == 4
+            && fs[0x148..0x200].iter().all(|value| *value == 0);
+        let xts_normal = (supports_xts_partition(fs, section) || supports_xts_romfs(fs, section))
+            && fs[0x178..0x1a0].iter().all(|b| *b == 0);
+        let compressed_standalone_romfs = ((info.content_type == 2 && modified_romfs.is_some())
+            || (info.content_type == 0
+                && section.index == 1
+                && (slots == HashSet::from([0, 1]) || slots == HashSet::from([0, 1, 2]))))
+            && (fs[2], fs[3]) == (0, 3)
+            && fs[0x178..0x1a0].iter().any(|b| *b != 0)
+            && matches!(section.encryption_type, 1..=3)
+            && fs[0xc8..0xe8].iter().any(|b| *b != 0)
+            && validate_standalone_compressed_layout(fs, section.size).is_ok();
+        let compressed_program_pfs = info.content_type == 0
+            && (fs[2], fs[3]) == (1, 2)
+            && matches!(section.encryption_type, 1..=3)
+            && fs[0x178..0x1a0].iter().any(|b| *b != 0)
+            && validate_standalone_compressed_layout(fs, section.size).is_ok()
+            && partitionfs_integrity_required(
+                fs,
+                &info.decrypted_header[0x280 + section.index * 32..0x2a0 + section.index * 32],
+            )?;
+        let plain_indirect =
+            section.encryption_type == 1 && plain_indirect_extent(fs, section.size).is_some();
+        let skip_indirect =
+            section.encryption_type == 6 && supports_skip_hash_indirect(fs, section.size);
+        let skip_standalone = skip_hash_romfs_prefix(fs, section).is_some()
+            && (modified_romfs.is_some() || indexed_root.is_some());
+        let flatten_bktr = (section.encryption_type == 4 || plain_indirect || skip_indirect)
             && info.content_type == 0
-            && modified_romfs.is_some()
+            && (modified_romfs.is_some() || indexed_root.is_some())
             && (fs[2], fs[3]) == (0, 3);
         // Metadata hash type 1 is supported *only* on a BKTR section whose
         // complete authenticated lookup IVFC is subsequently verified.
@@ -500,10 +822,19 @@ pub fn repack_nca(
             fs[5] == 0
         };
         ensure!(
-            (normal || flatten_bktr) && section.encryption_type == fs[4] && metadata_type_supported,
+            (normal
+                || flatten_bktr
+                || xts_normal
+                || compressed_standalone_romfs
+                || compressed_program_pfs
+                || sparse_control
+                || mapped
+                || skip_standalone)
+                && section.encryption_type == fs[4]
+                && metadata_type_supported,
             "NCA contains compressed, sparse or unsupported filesystem storage"
         );
-        if flatten_bktr {
+        if flatten_bktr && !plain_indirect && !skip_indirect {
             validate_bktr_header(fs, section.size)?;
         }
         let at = 0x280 + section.index * 0x20;
@@ -512,26 +843,134 @@ pub fn repack_nca(
             info.decrypted_header[at..at + 32] == expected,
             "NCA filesystem header hash mismatch"
         );
+        // The newly qualified compressed and XTS RomFS writers require
+        // the original physical integrity tree, not just its header.
+        if skip_standalone {
+            let mut reader =
+                SectionReader::new_skip_hash_romfs(&mut input, 0, section, &info, keys)?;
+            verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
+        } else if sparse_control || (mapped && fs[2] == 0) {
+            let mut reader = SectionReader::new_sparse(
+                &mut input,
+                0,
+                nca_size,
+                section,
+                &info,
+                keys,
+                Some(cancel),
+            )?;
+            verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
+            if fs[0x178..0x1a0].iter().any(|&b| b != 0) {
+                let normalized = header_after_sparse(fs);
+                let compressed =
+                    CompressedBktrReader::open_standalone(reader, &normalized, section.size)?;
+                ensure!(
+                    compressed.logical_size() <= MAX_OUTPUT,
+                    "Compound sparse RomFS exceeds logical size limit"
+                );
+            }
+        } else if compressed_standalone_romfs
+            || (xts_normal && fs[2] == 0)
+            || (sparse_program && fs[2] == 0 && !flatten_bktr)
+        {
+            let mut reader = if section.encryption_type == 2 {
+                SectionReader::new_xts_romfs(&mut input, 0, section, &info, keys)?
+            } else {
+                SectionReader::new(
+                    &mut input,
+                    0,
+                    section,
+                    (section.encryption_type == 3)
+                        .then(|| derive_section_key(&info, keys))
+                        .transpose()?,
+                )
+            };
+            verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
+            if compressed_standalone_romfs {
+                let compressed = CompressedBktrReader::open_standalone(reader, fs, section.size)?;
+                ensure!(
+                    compressed.logical_size() <= MAX_OUTPUT,
+                    "Compressed RomFS exceeds logical size limit"
+                );
+            }
+        }
     }
-    ensure!(
-        prior_end == nca_size,
-        "NCA contains unknown trailing storage"
-    );
-    let section_key = if sections.iter().any(|s| matches!(s.encryption_type, 3 | 4)) {
+    let first_start = if sparse_program {
+        physical_extents.sort_unstable();
+        ensure!(
+            physical_extents[0].0 >= NCA_XTS_HEADER_SIZE as u64
+                && physical_extents.last().is_some_and(|e| e.1 == nca_size)
+                && physical_extents.windows(2).all(|w| w[0].1 <= w[1].0)
+                && u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?) == nca_size,
+            "Sparse Program physical extents invalid"
+        );
+        select_verified_program_exefs(&mut input, 0, nca_size, &info, keys, cancel)?;
+        physical_extents[0].0
+    } else {
+        ensure!(
+            prior_end == nca_size,
+            "NCA contains unknown trailing storage"
+        );
+        sections[0].offset
+    };
+    let section_key = if sections.iter().any(|s| matches!(s.encryption_type, 3..=6)) {
         Some(derive_section_key(&info, keys)?)
     } else {
         None
     };
 
+    let xts_key = sections
+        .iter()
+        .any(|s| s.encryption_type == 2)
+        .then(|| derive_xts_section_key(&info, keys))
+        .transpose()?;
+
     // BKTR IVFC descriptors describe *virtual* storage much larger than the
     // physical patch section. Validate its relocation tree and logical end
     // before using those descriptors to allocate the new standalone image.
     for section in &sections {
-        if section.encryption_type != 4 {
-            continue;
-        }
         let at = 0x400 + section.index * 0x200;
         let fs_header = &info.decrypted_header[at..at + 0x200];
+        if section.encryption_type == 1 && plain_indirect_extent(fs_header, section.size).is_some()
+        {
+            let (relocations, _) = collect_plain_indirect(
+                &mut input,
+                0,
+                nca_size,
+                section.offset,
+                section.size,
+                fs_header,
+            )?;
+            ensure!(
+                relocations.virtual_size <= MAX_OUTPUT && !relocations.entries.is_empty(),
+                "Invalid plain overlay logical size"
+            );
+            ivfc_levels(fs_header, relocations.virtual_size)?;
+            bktr_logical_sizes[section.index] = Some(relocations.virtual_size);
+            continue;
+        }
+        if !matches!(section.encryption_type, 4 | 6) {
+            continue;
+        }
+        let skip_crypto = if section.encryption_type == 6 {
+            ensure!(
+                supports_skip_hash_indirect(fs_header, section.size),
+                "Unqualified skip-layer indirect rebuild"
+            );
+            // Reuse the same bounded authenticated-overlay crypto lookup
+            // parser as the extraction stage; no opaque type-6 copy.
+            Some(collect_from_reader(
+                &mut input,
+                0,
+                nca_size,
+                section.offset,
+                section.size,
+                fs_header,
+                &section_key.context("BKTR section key unavailable")?,
+            )?)
+        } else {
+            None
+        };
         // The newer patch metadata hash extension must authenticate both
         // physical lookup trees before flattening them to plain AES-CTR.
         verify_patch_metadata_integrity(
@@ -556,6 +995,26 @@ pub fn repack_nca(
             !relocations.entries.is_empty() && relocations.virtual_size <= MAX_OUTPUT,
             "BKTR has an invalid logical image size"
         );
+        if let Some(crypto) = skip_crypto {
+            ensure!(
+                !crypto.entries.is_empty(),
+                "Skip-layer crypto lookup is empty"
+            );
+            for (i, entry) in relocations.entries.iter().enumerate() {
+                if entry.from_patch {
+                    let end = relocations
+                        .entries
+                        .get(i + 1)
+                        .map_or(relocations.virtual_size, |e| e.virtual_offset);
+                    ensure!(
+                        end.checked_sub(entry.virtual_offset)
+                            .and_then(|len| entry.source_offset.checked_add(len))
+                            .is_some_and(|end| end <= crypto.bktr_offset),
+                        "Skip-layer patch relocation exceeds physical data"
+                    );
+                }
+            }
+        }
         ivfc_levels(fs_header, relocations.virtual_size)?;
         validate_bktr_compression(fs_header, relocations.virtual_size)?;
         bktr_logical_sizes[section.index] = Some(relocations.virtual_size);
@@ -565,7 +1024,7 @@ pub fn repack_nca(
         .prefix("nsrp_native_build_")
         .tempdir_in(parent)?;
     let mut images = Vec::new();
-    let mut romfs_stats = None::<RomfsBuildStats>;
+    let mut romfs_files = 0usize;
     let mut exefs_files = 0;
     let mut used_romfs = false;
     let mut used_exefs = false;
@@ -578,22 +1037,96 @@ pub fn repack_nca(
         } else {
             None
         };
-        let is_exefs = fs_header[2] == 1 && original_is_exefs(&mut input, section, fs_header, key)?;
-        if let Some(romfs_dir) = modified_romfs.filter(|_| fs_header[2] == 0) {
-            ensure!(!used_romfs, "NCA has multiple RomFS sections");
+        let is_exefs = if sparse_program {
+            section.index == 0
+        } else {
+            fs_header[2] == 1
+                && original_is_exefs(&mut input, section, fs_header, key, &info, keys, cancel)?
+        };
+        let indexed_dir =
+            indexed_root.map(|root| root.join(format!("romfs-section{}", section.index)));
+        if let Some(romfs_dir) = modified_romfs
+            .or(indexed_dir.as_deref())
+            .filter(|_| fs_header[2] == 0)
+        {
+            ensure!(
+                !used_romfs || indexed_root.is_some(),
+                "NCA has multiple RomFS sections"
+            );
             used_romfs = true;
-            let image = scratch.path().join("romfs.img");
-            romfs_stats = Some(build_romfs(romfs_dir, &image, cancel)?);
+            let image = scratch.path().join(format!("romfs-{}.img", section.index));
+            romfs_files += build_romfs(romfs_dir, &image, cancel)?.files;
             let dest = scratch
                 .path()
                 .join(format!("section_{}.bin", section.index));
-            let normalized = if section.encryption_type == 4 {
+            let mut normalized = if bktr_logical_sizes[section.index].is_some() {
                 flattened_bktr_header(fs_header)
             } else {
-                fs_header.to_vec()
+                let mut header = fs_header.to_vec();
+                if section.encryption_type == 5 {
+                    header[4] = 3;
+                }
+                header
             };
+            // The new RomFS tree contains logical decompressed files.
+            normalized[0x178..0x1a0].fill(0);
+            normalized[0x148..0x178].fill(0);
             let logical_size = bktr_logical_sizes[section.index].unwrap_or(section.size);
-            let header = rebuild_romfs_section(&normalized, logical_size, &image, &dest, cancel)?;
+            // Preserve compression on independently qualified standalone
+            // Control sections when it actually saves space. Existing BKTR
+            // Program flattening semantics stay unchanged.
+            let encoded_image = scratch
+                .path()
+                .join(format!("compressed-{}.img", section.index));
+            let compressed =
+                if info.content_type == 2 && fs_header[0x178..0x1a0].iter().any(|b| *b != 0) {
+                    let mut src = File::open(&image)?;
+                    let length = src.metadata()?.len();
+                    let mut encoded = File::create_new(&encoded_image)?;
+                    let result = encode_storage(&mut src, length, &mut encoded, cancel)?;
+                    encoded.flush()?;
+                    result
+                } else {
+                    None
+                };
+            let mut header = rebuild_romfs_section(
+                &normalized,
+                logical_size,
+                if compressed.is_some() {
+                    &encoded_image
+                } else {
+                    &image
+                },
+                &dest,
+                cancel,
+            )?;
+            if let Some(layout) = compressed {
+                layout.write_descriptor(&mut header);
+                let mut physical = File::open(&dest)?;
+                let len = physical.metadata()?.len();
+                verify_ivfc_reader(&mut physical, &header, len, cancel)?;
+                let mut decoded = CompressedBktrReader::open_standalone(physical, &header, len)?;
+                let mut original = File::open(&image)?;
+                let expected_len = original.metadata()?.len();
+                ensure!(
+                    decoded.logical_size() == expected_len,
+                    "Compressed Control readback length mismatch"
+                );
+                let mut expected = vec![0u8; COPY_BUFFER];
+                let mut actual = vec![0u8; COPY_BUFFER];
+                let mut left = expected_len;
+                while left > 0 {
+                    check(cancel)?;
+                    let n = left.min(COPY_BUFFER as u64) as usize;
+                    original.read_exact(&mut expected[..n])?;
+                    decoded.read_exact(&mut actual[..n])?;
+                    crate::integrity::require_match(
+                        expected[..n] == actual[..n],
+                        "Compressed Control logical readback mismatch",
+                    )?;
+                    left -= n as u64;
+                }
+            }
             images.push(RebuiltSection {
                 index: section.index,
                 image: dest,
@@ -607,7 +1140,13 @@ pub fn repack_nca(
             let dest = scratch
                 .path()
                 .join(format!("section_{}.bin", section.index));
-            let header = rebuild_exefs_section(fs_header, &image, &dest, cancel)?;
+            let mut normalized = fs_header.to_vec();
+            // The edited logical PFS0 has its own freshly built hash tree.
+            // A stale physical CompressionStorage descriptor would
+            // address the old compressed stream.
+            normalized[0x178..0x1a0].fill(0);
+            normalized[0x148..0x178].fill(0);
+            let header = rebuild_exefs_section(&normalized, &image, &dest, cancel)?;
             images.push(RebuiltSection {
                 index: section.index,
                 image: dest,
@@ -616,7 +1155,7 @@ pub fn repack_nca(
         }
     }
     ensure!(
-        modified_romfs.is_none() || used_romfs,
+        (modified_romfs.is_none() && indexed_root.is_none()) || used_romfs,
         "NCA has no supported RomFS section"
     );
     ensure!(
@@ -626,7 +1165,6 @@ pub fn repack_nca(
     let mut new_header = info.decrypted_header.clone();
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     let out = staged.as_file_mut();
-    let first_start = sections[0].offset;
     input.seek(SeekFrom::Start(0))?;
     stream_copy(&mut input, out, first_start, cancel)?;
     let mut next = first_start;
@@ -646,12 +1184,21 @@ pub fn repack_nca(
                 check(cancel)?;
                 let take = usize::try_from((size - copied).min(buffer.len() as u64))?;
                 image.read_exact(&mut buffer[..take])?;
-                if matches!(section.encryption_type, 3 | 4) {
+                // Encrypt according to the *rebuilt* filesystem header:
+                // both skip-layer variants are flattened to ordinary CTR.
+                if rebuilt.fs_header[4] == 3 {
                     nca_ctr_xcrypt_range(
                         &mut buffer[..take],
                         &section_key.context("NCA crypto key missing")?,
                         &section.counter,
                         start + copied,
+                    )?;
+                } else if rebuilt.fs_header[4] == 2 {
+                    nca_xts_transform_range(
+                        &mut buffer[..take],
+                        &xts_key.context("NCA XTS key missing")?,
+                        copied,
+                        true,
                     )?;
                 }
                 out.write_all(&buffer[..take])?;
@@ -662,10 +1209,62 @@ pub fn repack_nca(
             let hash_at = 0x280 + section.index * 0x20;
             new_header[hash_at..hash_at + 32].copy_from_slice(&Sha256::digest(&rebuilt.fs_header));
             size
+        } else if sparse_program
+            && sparse_physical_extent(
+                &info.decrypted_header
+                    [0x400 + section.index * 0x200..0x600 + section.index * 0x200],
+                section,
+                &info,
+                nca_size,
+            )
+            .is_some()
+        {
+            // The unchanged logical partition was fully authenticated above.
+            // Normalize directly into the private final file instead of
+            // materializing another complete plaintext section on disk.
+            ensure!(
+                start
+                    .checked_add(section.size)
+                    .is_some_and(|end| end <= MAX_OUTPUT),
+                "Sparse Program output exceeds safety limit"
+            );
+            let mut reader = SectionReader::new_sparse(
+                &mut input,
+                0,
+                nca_size,
+                section,
+                &info,
+                keys,
+                Some(cancel),
+            )?;
+            let mut buffer = vec![0u8; section.size.min(COPY_BUFFER as u64) as usize];
+            let mut copied = 0u64;
+            while copied < section.size {
+                check(cancel)?;
+                let n = (section.size - copied).min(buffer.len() as u64) as usize;
+                reader.read_exact(&mut buffer[..n])?;
+                if section.encryption_type == 3 {
+                    nca_ctr_xcrypt_range(
+                        &mut buffer[..n],
+                        &section_key.context("NCA crypto key missing")?,
+                        &section.counter,
+                        start + copied,
+                    )?;
+                }
+                out.write_all(&buffer[..n])?;
+                copied += n as u64;
+            }
+            let fs_start = 0x400 + section.index * 0x200;
+            new_header[fs_start + 0x148..fs_start + 0x178].fill(0);
+            let hash_at = 0x280 + section.index * 0x20;
+            let digest = Sha256::digest(&new_header[fs_start..fs_start + 0x200]);
+            new_header[hash_at..hash_at + 32].copy_from_slice(&digest);
+            section.size
         } else {
             ensure!(
-                section.encryption_type != 4,
-                "BKTR sections cannot be copied into a standalone NCA"
+                bktr_logical_sizes[section.index].is_none()
+                    && !matches!(section.encryption_type, 5 | 6),
+                "Indirect/skip-layer sections cannot be copied into a standalone NCA"
             );
             let unchanged_key = if section.encryption_type == 3 {
                 Some(section_key.as_ref().context("NCA crypto key missing")?)
@@ -701,9 +1300,11 @@ pub fn repack_nca(
         out.metadata()?.len() == next,
         "NCA rebuilt size does not match header"
     );
+    crate::atomic_file::check_stable_input(source, &input, &source_stamp)?;
+    check(cancel)?;
     staged.persist_noclobber(output)?;
     Ok(NcaRebuildStats {
-        romfs_files: romfs_stats.map_or(0, |v| v.files),
+        romfs_files,
         exefs_files,
         bytes: next,
     })

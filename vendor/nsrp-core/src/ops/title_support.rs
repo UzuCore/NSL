@@ -1,17 +1,13 @@
-use crate::{
-    formats::ncz_stream::decompress_ncz_region_to_nca, ops::container::ContainerEntry,
-    process::run_tool,
-};
+use crate::ops::container::ContainerEntry;
 use anyhow::{Context, Result, bail};
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
 const NACP_TITLE_AREA_SIZE: usize = 0x3000;
@@ -44,9 +40,12 @@ fn decode_nacp_title_table(data: &[u8]) -> Result<(Vec<u8>, usize, u8)> {
     if compressed_size == 0 || compressed_size > NACP_TITLE_AREA_SIZE - 2 {
         bail!("NACP 압축 title 크기가 잘못되었습니다: {compressed_size}");
     }
-    let mut decoder = DeflateDecoder::new(&data[2..2 + compressed_size]);
+    // A corrupt title table must not expand without limit. The format has
+    // exactly 32 fixed-size records, irrespective of the compressed size.
+    let decoder = DeflateDecoder::new(&data[2..2 + compressed_size]);
     let mut decoded = Vec::with_capacity(0x6000);
     decoder
+        .take(0x6001)
         .read_to_end(&mut decoded)
         .context("NACP 압축 title DEFLATE 해제 실패")?;
     if decoded.len() != 0x6000 {
@@ -213,120 +212,46 @@ pub(crate) fn find_cnmt_content_row(data: &[u8], nca_id: &str) -> Option<usize> 
     let count = u16::from_le_bytes(data[0x10..0x12].try_into().ok()?) as usize;
     let base = 0x20 + ext;
     let expected = hex::decode(nca_id).ok()?;
-    for i in 0..count {
-        let row = base + i * 0x38;
-        if row + 0x38 <= data.len() && data[row + 0x20..row + 0x30] == expected {
-            return Some(row);
-        }
+    if expected.len() != 16 {
+        return None;
     }
-    None
+    let end = base.checked_add(count.checked_mul(0x38)?)?;
+    let rows = data.get(base..end)?.as_chunks::<0x38>().0;
+    let mut matches = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row[0x20..0x30] == expected);
+    let (i, _) = matches.next()?;
+    matches.next().is_none().then_some(base + i * 0x38)
 }
 
+/// The retired plaintext/XOR fallback could write an unchanged hash tree
+/// around modified metadata (and used a CTR operation on XTS ciphertext).
+/// Publish only a native edit whose source integrity and output readback
+/// are verified. Unknown edit geometries fail before publication.
 pub(crate) fn patch_cnmt_nca(
     encrypted_path: &Path,
     old_cnmt: &[u8],
     new_cnmt: &[u8],
-    hactool: &Path,
-    prod_keys: &Path,
-    title_key: Option<&[u8]>,
+    keys: &crate::keys::KeySet,
     temp_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     if old_cnmt.len() != new_cnmt.len() {
         bail!("CNMT length changed");
     }
-    let plain_path = temp_dir.join("cnmt_plain.nca");
-    let mut args = vec![
-        OsString::from("-k"),
-        prod_keys.as_os_str().to_owned(),
-        OsString::from("--disablekeywarns"),
-        OsString::from(format!("--plaintext={}", plain_path.display())),
-    ];
-    if let Some(key) = title_key {
-        args.push(OsString::from(format!("--titlekey={}", hex::encode(key))));
-    }
-    args.push(encrypted_path.as_os_str().to_owned());
-    let tool = run_tool(hactool, args, Some(temp_dir), cancel)?;
-    if !tool.success() || !plain_path.is_file() {
-        let mut detail = tool.combined();
-        if let Some(parent) = hactool.parent() {
-            let hactoolnet = parent.join("hactoolnet.exe");
-            if hactoolnet.is_file() {
-                let _ = fs::remove_file(&plain_path);
-                let mut args = vec![
-                    OsString::from("-k"),
-                    prod_keys.as_os_str().to_owned(),
-                    OsString::from("--disablekeywarns"),
-                    OsString::from("--plaintext"),
-                    plain_path.as_os_str().to_owned(),
-                ];
-                if let Some(key) = title_key {
-                    args.extend([
-                        OsString::from("--titlekey"),
-                        OsString::from(hex::encode(key)),
-                    ]);
-                }
-                args.push(encrypted_path.as_os_str().to_owned());
-                let net = run_tool(&hactoolnet, args, Some(temp_dir), cancel)?;
-                if net.success() && plain_path.is_file() {
-                    detail.clear();
-                } else {
-                    detail = net.combined();
-                }
-            }
-        }
-        if !plain_path.is_file() {
-            bail!("failed to extract CNMT plaintext: {detail}");
-        }
-    }
-    let plain = fs::read(&plain_path)?;
-    let abs = find_cnmt_payload_offset(&plain).context("CNMT payload not found")?;
-    if abs + old_cnmt.len() > plain.len() {
-        bail!("CNMT payload out of range");
-    }
-    let mut encrypted = fs::read(encrypted_path)?;
-    if abs + old_cnmt.len() > encrypted.len() {
-        bail!("encrypted CNMT NCA out of range");
-    }
-    for i in 0..old_cnmt.len() {
-        encrypted[abs + i] ^= old_cnmt[i] ^ new_cnmt[i];
-    }
     let output = temp_dir.join("new_meta.cnmt.nca");
-    fs::write(&output, encrypted)?;
-    Ok(output)
-}
-
-pub(crate) fn find_cnmt_payload_offset(data: &[u8]) -> Option<usize> {
-    let pfs0 = data.windows(4).position(|w| w == b"PFS0")?;
-    if pfs0 + 16 > data.len() {
-        return None;
+    if crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+        encrypted_path,
+        old_cnmt,
+        new_cnmt,
+        &output,
+        keys,
+        cancel,
+    )? {
+        return Ok(output);
     }
-    let count = u32::from_le_bytes(data[pfs0 + 4..pfs0 + 8].try_into().ok()?) as usize;
-    let string_size = u32::from_le_bytes(data[pfs0 + 8..pfs0 + 12].try_into().ok()?) as usize;
-    let entries = pfs0 + 16;
-    let strings = entries.checked_add(count.checked_mul(24)?)?;
-    let data_start = strings.checked_add(string_size)?;
-    if data_start > data.len() {
-        return None;
-    }
-    for i in 0..count {
-        let row = entries + i * 24;
-        if row + 24 > data.len() {
-            return None;
-        }
-        let offset = u64::from_le_bytes(data[row..row + 8].try_into().ok()?) as usize;
-        let name_off = u32::from_le_bytes(data[row + 16..row + 20].try_into().ok()?) as usize;
-        let name_start = strings.checked_add(name_off)?;
-        if name_start >= data_start {
-            return None;
-        }
-        let end = data[name_start..data_start].iter().position(|&b| b == 0)? + name_start;
-        let name = std::str::from_utf8(&data[name_start..end]).ok()?;
-        if name.ends_with(".cnmt") {
-            return data_start.checked_add(offset);
-        }
-    }
-    None
+    bail!("Unsupported verified CNMT edit layout; no modified metadata published")
 }
 
 pub(crate) fn materialize_entry(
@@ -335,23 +260,8 @@ pub(crate) fn materialize_entry(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    if entry.name.to_ascii_lowercase().ends_with(".ncz") {
-        let mut reader = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-        let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-        decompress_ncz_region_to_nca(
-            &mut reader,
-            entry.offset,
-            entry.size,
-            &mut out,
-            cancel,
-            |_, _| {},
-        )?;
-        out.flush()?;
-        Ok(())
-    } else {
-        let mut reader = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-        copy_region(&mut reader, entry.offset, entry.size, output, cancel)
-    }
+    crate::ops::ncz_integrity::materialize_entry_verified(input, entry, output, None, None, cancel)
+        .map(|_| ())
 }
 
 pub(crate) fn copy_region<R: Read + Seek>(
@@ -361,21 +271,8 @@ pub(crate) fn copy_region<R: Read + Seek>(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    reader.seek(SeekFrom::Start(offset))?;
-    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-    let mut remaining = size;
-    let mut buf = vec![0u8; 8 * 1024 * 1024];
-    while remaining > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("operation cancelled");
-        }
-        let take = remaining.min(buf.len() as u64) as usize;
-        reader.read_exact(&mut buf[..take])?;
-        out.write_all(&buf[..take])?;
-        remaining -= take as u64;
-    }
-    out.flush()?;
-    Ok(())
+    let mut scratch = vec![0; 2 * 1024 * 1024];
+    crate::ops::container::copy_region_atomic(reader, offset, size, output, &mut scratch, cancel)
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<[u8; 32]> {
@@ -392,23 +289,29 @@ pub(crate) fn sha256_file(path: &Path) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
-pub(crate) fn move_file(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
-        fs::remove_file(dst)?;
-    }
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(src, dst)?;
-            fs::remove_file(src)?;
-            Ok(())
-        }
-    }
+pub(crate) fn move_file(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<()> {
+    crate::atomic_file::publish_generated_file(src, dst, cancel)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage114_compressed_title_table_expansion_is_bounded() -> Result<()> {
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&vec![0u8; 1024 * 1024])?;
+        let compressed = encoder.finish()?;
+        assert!(compressed.len() < NACP_TITLE_AREA_SIZE - 2);
+        let mut nacp = vec![0u8; 0x4000];
+        nacp[NACP_TITLES_DATA_FORMAT_OFFSET] = 1;
+        nacp[..2].copy_from_slice(&(compressed.len() as u16).to_le_bytes());
+        nacp[2..2 + compressed.len()].copy_from_slice(&compressed);
+        let original = nacp.clone();
+        assert!(patch_nacp_titles(&mut nacp, Some("Example"), None, None).is_err());
+        assert_eq!(nacp, original);
+        Ok(())
+    }
 
     #[test]
     fn patches_format1_titles_and_preserves_publisher_fallback() -> Result<()> {

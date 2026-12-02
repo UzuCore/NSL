@@ -182,7 +182,9 @@ impl NslApp {
             src.file_name().unwrap_or_default().to_string_lossy()
         );
         std::thread::spawn(move || {
-            let result = decompress::decompress(&src, &root).map_err(|e| e.to_string());
+            let keys = crate::scanner::prod_keys();
+            let result = decompress::decompress_with_keys(&src, &root, keys.as_deref())
+                .map_err(|e| e.to_string());
             let _ = log.send(match &result {
                 Ok(path) => format!("✅ 압축 해제 완료 · {}", path.display()),
                 Err(error) => format!("❌ 압축 해제 실패 · {error}"),

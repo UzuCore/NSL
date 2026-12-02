@@ -88,11 +88,9 @@ fn merge_local_package_group_with_keys(
     let meta = tempfile::Builder::new()
         .prefix("nsl-local-group-meta-")
         .tempdir()?;
-    let disabled = meta.path().join("_nsl_external_tool_disabled.exe");
-    let (base_entries, prior, _) = cnmt::discover_game_metadata(
+    let (base_entries, prior, _) = cnmt::discover_game_metadata_native(
         original,
         &meta.path().join("base"),
-        &disabled,
         keys_path,
         &control.cancelled,
     )?;
@@ -109,10 +107,9 @@ fn merge_local_package_group_with_keys(
     let mut incoming = Vec::with_capacity(inputs.len());
     for (i, input) in inputs.iter().enumerate() {
         control.ensure_running()?;
-        let (entries, cnmts, _) = cnmt::discover_game_metadata(
+        let (entries, cnmts, _) = cnmt::discover_game_metadata_native(
             &input.path,
             &meta.path().join(format!("patch-{i}")),
-            &disabled,
             keys_path,
             &control.cancelled,
         )?;
@@ -148,13 +145,8 @@ fn merge_local_package_group_with_keys(
             fs::symlink_metadata(path)?.file_type().is_file(),
             "Invalid local group output type"
         );
-        let (entries, cnmts, _) = cnmt::discover_game_metadata(
-            path,
-            verify_dir,
-            &disabled,
-            keys_path,
-            &control.cancelled,
-        )?;
+        let (entries, cnmts, _) =
+            cnmt::discover_game_metadata_native(path, verify_dir, keys_path, &control.cancelled)?;
         for (input, metadata) in inputs.iter().zip(&incoming) {
             if let Some(id) = &input.dlc_id {
                 validate_dlc_cnmts(&cnmts, base_id, id, input.version)?;
@@ -240,7 +232,6 @@ fn merge_local_package_group_with_keys(
             &sources,
             output_kind,
             work.path(),
-            &disabled,
             keys_path,
             &mut keys,
             control,

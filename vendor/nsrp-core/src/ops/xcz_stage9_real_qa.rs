@@ -47,7 +47,8 @@ fn isolated_real_ncz_staged_xcz_matches_streamed_decompression() -> Result<()> {
     let private = tempfile::Builder::new()
         .prefix("stage9-real-xcz-")
         .tempdir_in(&qa_root)?;
-    let original_sha = sha256_file(&source)?;
+    let cancel = AtomicBool::new(false);
+    let original_sha = sha256_file(&source, &cancel)?;
     let compressed_at = index
         .data_start
         .checked_add(compressed.offset)
@@ -56,21 +57,13 @@ fn isolated_real_ncz_staged_xcz_matches_streamed_decompression() -> Result<()> {
     let mut source_file = File::open(&source)?;
     source_file.seek(SeekFrom::Start(compressed_at))?;
     let mut ncz_output = BufWriter::with_capacity(2 * 1024 * 1024, File::create(&ncz_path)?);
-    let cancel = AtomicBool::new(false);
-    let mut scratch = vec![0u8; 2 * 1024 * 1024];
-    copy_exact(
-        &mut source_file,
-        &mut ncz_output,
-        compressed.size,
-        &cancel,
-        &mut scratch,
-    )?;
+    copy_exact(&mut source_file, &mut ncz_output, compressed.size, &cancel)?;
     ncz_output.flush()?;
     drop(ncz_output);
     anyhow::ensure!(fs::metadata(&ncz_path)?.len() == compressed.size);
     assert_eq!(
         hash_region(&source, compressed_at, compressed.size)?,
-        sha256_file(&ncz_path)?
+        sha256_file(&ncz_path, &cancel)?
     );
 
     let secure = private.path().join("secure.hfs0");
@@ -91,13 +84,21 @@ fn isolated_real_ncz_staged_xcz_matches_streamed_decompression() -> Result<()> {
     let staged = private.path().join("staged_restored.xci");
     let streamed = private.path().join("streamed_restored.xci");
     let start = std::time::Instant::now();
-    let staged_stats =
-        transform_xci_staged(&gamecard, &staged, None, &cancel, &mut |_| {}, &mut |_| {})?;
+    let staged_stats = transform_xci_staged(
+        &gamecard,
+        &staged,
+        None,
+        None,
+        &cancel,
+        &mut |_| {},
+        &mut |_| {},
+    )?;
     let staged_seconds = start.elapsed().as_secs_f64();
     let start = std::time::Instant::now();
     let streamed_stats = streaming::transform_xci_streamed(
         &gamecard,
         &streamed,
+        None,
         None,
         &cancel,
         &mut |_| {},
@@ -120,7 +121,11 @@ fn isolated_real_ncz_staged_xcz_matches_streamed_decompression() -> Result<()> {
     }
     assert_eq!(hashes[0], hashes[1], "restored NCA differs between paths");
     assert_eq!(nca_sizes[0], nca_sizes[1]);
-    assert_eq!(original_sha, sha256_file(&source)?, "source NSZ changed");
+    assert_eq!(
+        original_sha,
+        sha256_file(&source, &cancel)?,
+        "source NSZ changed"
+    );
     println!(
         "STAGE9_REAL_NCZ_XCZ_PATHS_PASS compressed_bytes={} restored_nca_bytes={} staged_seconds={staged_seconds:.3} streamed_seconds={streamed_seconds:.3}",
         compressed.size, nca_sizes[0]

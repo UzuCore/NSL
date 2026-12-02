@@ -32,6 +32,15 @@ fn patch_table_ranges(fs: &[u8], section_size: u64) -> Result<BktrPatchTableRang
     if fs.len() < 0x200 {
         bail!("BKTR filesystem header is truncated");
     }
+    // All callers, including the NCZ planner which may inspect only the
+    // crypto table, must refuse unsupported sparse/extension layouts.
+    ensure!(
+        matches!(fs[5], 0 | 1)
+            && fs[0x148..0x178].iter().all(|&b| b == 0)
+            && fs[0x1d0..0x200].iter().all(|&b| b == 0)
+            && (fs[5] != 0 || fs[0x1a0..0x1d0].iter().all(|&b| b == 0)),
+        "BKTR sparse or unsupported metadata layout"
+    );
     let reloc_offset = read_i64(fs, PATCH_RELOC_OFFSET, "relocation offset")?;
     let reloc_size = read_i64(fs, PATCH_RELOC_SIZE, "relocation size")?;
     let enc_offset = read_i64(fs, PATCH_ENC_OFFSET, "encryption offset")?;
@@ -88,7 +97,10 @@ fn patch_table_ranges(fs: &[u8], section_size: u64) -> Result<BktrPatchTableRang
 /// Authenticate the newer BKTR patch lookup tables through their AES-CTR
 /// decrypted SHA256 metadata trailer and a complete 3-layer IVFC tree.
 /// Missing metadata is supported for legacy BKTR; unrecognized metadata,
-/// compression and sparse variants fail closed.
+/// hash, compression and sparse variants fail closed. Metadata-hashed BKTR
+/// may legitimately contain a separate compressed RomFS BucketTree index
+/// (FS 0x178..0x1a0); that index does not replace or weaken the lookup-tree
+/// IVFC chain checked below.
 pub fn verify_patch_metadata_integrity<R: Read + Seek>(
     reader: &mut R,
     nca_base: u64,
@@ -98,17 +110,41 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
     fs: &[u8],
     key: &[u8; 16],
 ) -> Result<bool> {
+    verify_patch_metadata_integrity_inner(
+        reader,
+        nca_base,
+        nca_size,
+        section_offset,
+        section_size,
+        fs,
+        Some(key),
+    )
+}
+
+fn verify_patch_metadata_integrity_inner<R: Read + Seek>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs: &[u8],
+    key: Option<&[u8; 16]>,
+) -> Result<bool> {
     ensure!(fs.len() == 0x200, "BKTR metadata FS header truncated");
+    ensure!(
+        fs[0x148..0x178].iter().all(|&b| b == 0) && fs[0x1d0..0x200].iter().all(|&b| b == 0),
+        "BKTR sparse or unrecognized storage extension is unsupported"
+    );
     let trailer = &fs[0x1a0..0x1d0];
     if fs[5] == 0 && trailer.iter().all(|&byte| byte == 0) {
         return Ok(false);
     }
-    // Authenticated BKTR can also contain an independent compressed RomFS
-    // BucketTree descriptor at 0x178..0x1a0. Verify its bounded geometry
-    // instead of treating that legitimate region as reserved metadata.
-    // The original SHA and every IVFC lookup block are still checked below.
     let compressed = &fs[0x178..0x1a0];
     let has_compression = compressed.iter().any(|&byte| byte != 0);
+    // The 0x18-byte BucketTree entries pack [virtual, physical, type+size].
+    // The metadata descriptor is authenticated as part of the NCA FS header;
+    // its full index is validated separately against the reconstructed
+    // virtual RomFS geometry by CompressedBktrReader.
     let compression_supported = !has_compression
         || (LittleEndian::read_u64(&fs[0x178..0x180]) > 0
             && (0x8000..=32 * 1024 * 1024).contains(&LittleEndian::read_u64(&fs[0x180..0x188]))
@@ -160,14 +196,17 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
             .context("BKTR metadata source offset overflow")?;
         reader.seek(SeekFrom::Start(absolute))?;
         reader.read_exact(target)?;
-        nca_ctr_xcrypt_range(target, key, &counter, section_position)
+        if let Some(key) = key {
+            nca_ctr_xcrypt_range(target, key, &counter, section_position)?;
+        }
+        Ok(())
     };
     let mut metadata = [0u8; 0xe8];
     read_decrypted(info_offset, &mut metadata)?;
-    ensure!(
+    crate::integrity::require_match(
         Sha256::digest(metadata)[..] == trailer[0x10..0x30],
-        "BKTR metadata SHA256 differs from NCA FS header"
-    );
+        "BKTR metadata SHA256 differs from NCA FS header",
+    )?;
     // The authenticated NcaMetaDataHashData prefixes an IVFC metadata
     // structure with its physical hash-layer offset.
     let layer_offset = LittleEndian::read_u64(&metadata[0..8]);
@@ -193,10 +232,10 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
     );
     let mut hash_layer = [0u8; NODE_SIZE];
     read_decrypted(layer_offset, &mut hash_layer)?;
-    ensure!(
+    crate::integrity::require_match(
         Sha256::digest(hash_layer)[..] == metadata[0xc8..0xe8],
-        "BKTR metadata IVFC root hash mismatch"
-    );
+        "BKTR metadata IVFC root hash mismatch",
+    )?;
     let mut block = [0u8; NODE_SIZE];
     for index in 0..data_size / NODE_SIZE as u64 {
         read_decrypted(
@@ -204,10 +243,10 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
             &mut block,
         )?;
         let start = index as usize * 32;
-        ensure!(
+        crate::integrity::require_match(
             Sha256::digest(block)[..] == hash_layer[start..start + 32],
-            "BKTR metadata IVFC lookup-table block hash mismatch"
-        );
+            "BKTR metadata IVFC lookup-table block hash mismatch",
+        )?;
     }
     Ok(true)
 }
@@ -227,6 +266,107 @@ pub struct BktrRelocationTable {
     pub entries: Vec<BktrRelocationEntry>,
 }
 
+/// The independently qualified plain indirect layout has a single
+/// relocation tree after the patch payload and no crypto table or other
+/// extension. Only authenticated standard IVFC overlays use this path.
+pub(crate) fn plain_indirect_extent(fs: &[u8], section_size: u64) -> Option<(u64, u64)> {
+    if fs.len() != 0x200
+        || fs[2..6] != [0, 3, 1, 0]
+        || &fs[8..12] != b"IVFC"
+        || fs[0x10..0x14] != 32u32.to_le_bytes()
+        || fs[0xc8..0xe8].iter().all(|&b| b == 0)
+        || fs[0x120..0x200].iter().any(|&b| b != 0)
+        || &fs[0x110..0x114] != b"BKTR"
+        || LittleEndian::read_u32(&fs[0x114..0x118]) != 1
+        || fs[0x11c..0x120].iter().any(|&b| b != 0)
+    {
+        return None;
+    }
+    let offset = LittleEndian::read_u64(&fs[0x100..0x108]);
+    let size = LittleEndian::read_u64(&fs[0x108..0x110]);
+    let count = LittleEndian::read_u32(&fs[0x118..0x11c]) as usize;
+    let buckets = count.div_ceil((NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE);
+    if !(1..=1_000_000).contains(&count)
+        || buckets > (NODE_SIZE - NODE_HEADER_SIZE) / 8
+        || size != (1 + buckets) as u64 * NODE_SIZE as u64
+        || offset == 0
+        || !offset.is_multiple_of(0x200)
+        || offset.checked_add(size) != Some(section_size)
+    {
+        return None;
+    }
+    Some((offset, size))
+}
+
+/// Type-6 qualification is limited to the authenticated unsalted IVFC
+/// layout with explicit CTR-EX clear/encrypted span flags. The two lookup
+/// tables retain the ordinary section CTR representation. Compression may
+/// follow the authenticated overlay; its geometry is checked separately
+/// against the complete virtual IVFC image. No sparse combination.
+pub(crate) fn supports_skip_hash_indirect(fs: &[u8], section_size: u64) -> bool {
+    fs.len() == 0x200
+        && fs[2..6] == [0, 3, 6, 0]
+        && &fs[8..12] == b"IVFC"
+        && fs[0x10..0x14] == 32u32.to_le_bytes()
+        && fs[0xc8..0xe8].iter().any(|&b| b != 0)
+        && fs[0x148..0x178].iter().all(|&b| b == 0)
+        && fs[0x1a0..0x200].iter().all(|&b| b == 0)
+        && (fs[0x178..0x1a0].iter().all(|&b| b == 0)
+            || (&fs[0x188..0x18c] == b"BKTR"
+                && LittleEndian::read_u32(&fs[0x18c..0x190]) == 1
+                && (1..=1_000_000).contains(&LittleEndian::read_u32(&fs[0x190..0x194]))
+                && fs[0x194..0x1a0].iter().all(|&b| b == 0)))
+        && &fs[0x110..0x114] == b"BKTR"
+        && &fs[0x130..0x134] == b"BKTR"
+        && LittleEndian::read_u32(&fs[0x114..0x118]) == 1
+        && LittleEndian::read_u32(&fs[0x134..0x138]) == 1
+        && fs[0x11c..0x120].iter().all(|&b| b == 0)
+        && fs[0x13c..0x140].iter().all(|&b| b == 0)
+        && patch_table_ranges(fs, section_size).is_ok()
+}
+
+pub(crate) fn collect_plain_indirect<R: Read + Seek>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs: &[u8],
+) -> Result<(BktrRelocationTable, BktrSectionInfo)> {
+    let (offset, size) =
+        plain_indirect_extent(fs, section_size).context("Unsupported plain indirect geometry")?;
+    ensure!(
+        section_offset
+            .checked_add(section_size)
+            .is_some_and(|e| e <= nca_size),
+        "Plain indirect section exceeds input"
+    );
+    let count = LittleEndian::read_u32(&fs[0x118..0x11c]) as usize;
+    let buckets = count.div_ceil((NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE);
+    let mut tree = vec![0; usize::try_from(size)?];
+    let at = nca_base
+        .checked_add(section_offset)
+        .and_then(|v| v.checked_add(offset))
+        .context("Plain indirect offset overflow")?;
+    reader.seek(SeekFrom::Start(at))?;
+    reader.read_exact(&mut tree)?;
+    let relocation = parse_relocation_tree(&tree, count, buckets, NODE_SIZE, offset)?;
+    // A validated inert clear mapping cannot invoke AES. The relocation
+    // reader can share its existing bounded virtual I/O path.
+    let crypto = BktrSectionInfo {
+        section_offset,
+        section_size,
+        bktr_offset: offset,
+        secure_value: 0,
+        entries: vec![AesCtrExEntry {
+            offset: 0,
+            encrypted: false,
+            generation: 0,
+        }],
+    };
+    Ok((relocation, crypto))
+}
+
 /// Decode the on-disk BKTR indirect (relocation) table. The table itself is
 /// encrypted with the regular NCA AES-CTR counter, not the per-subsection
 /// AES-CTR-EX counter used by the patched data region.
@@ -238,6 +378,26 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
     section_size: u64,
     fs_header: &[u8],
     section_key: &[u8; 16],
+) -> Result<BktrRelocationTable> {
+    collect_relocations_from_reader_inner(
+        reader,
+        nca_base,
+        nca_size,
+        section_offset,
+        section_size,
+        fs_header,
+        Some(section_key),
+    )
+}
+
+fn collect_relocations_from_reader_inner<R: Read + Seek>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs_header: &[u8],
+    section_key: Option<&[u8; 16]>,
 ) -> Result<BktrRelocationTable> {
     if fs_header.len() < 0x200 {
         bail!("BKTR relocation FS header is truncated");
@@ -289,16 +449,33 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
     reader.seek(SeekFrom::Start(absolute))?;
     reader.read_exact(&mut tree)?;
     let ctr = normal_section_counter(fs_header);
-    nca_ctr_xcrypt_range(&mut tree, section_key, &ctr, section_offset + tree_offset)?;
+    if let Some(key) = section_key {
+        nca_ctr_xcrypt_range(&mut tree, key, &ctr, section_offset + tree_offset)?;
+    }
 
+    parse_relocation_tree(&tree, total_count, bucket_count, node_bytes, tree_offset)
+}
+
+fn parse_relocation_tree(
+    tree: &[u8],
+    total_count: usize,
+    bucket_count: usize,
+    node_bytes: usize,
+    tree_offset: u64,
+) -> Result<BktrRelocationTable> {
+    let per_node = (NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE;
     let actual_buckets = LittleEndian::read_u32(&tree[4..8]) as usize;
     let virtual_size = LittleEndian::read_u64(&tree[8..16]);
-    if actual_buckets != bucket_count || virtual_size == 0 {
+    if LittleEndian::read_u32(&tree[0..4]) != 0
+        || actual_buckets != bucket_count
+        || virtual_size == 0
+    {
         bail!(
             "BKTR relocation root invalid: buckets={actual_buckets}/{bucket_count}, virtual_size={virtual_size}"
         );
     }
     let mut entries = Vec::with_capacity(total_count);
+    let mut previous_end = 0u64;
     for bucket in 0..bucket_count {
         let start = node_bytes + bucket * NODE_SIZE;
         let leaf = &tree[start..start + NODE_SIZE];
@@ -307,8 +484,9 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
         let bucket_end = LittleEndian::read_i64(&leaf[8..16]);
         if leaf_index != bucket as i32
             || count <= 0
-            || count as usize > per_node
+            || count as usize != (total_count - bucket * per_node).min(per_node)
             || bucket_end < 0
+            || bucket_end as u64 <= previous_end
             || bucket_end as u64 > virtual_size
         {
             bail!("BKTR relocation leaf is invalid: bucket={bucket}");
@@ -321,14 +499,19 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
             if v < 0 || source < 0 || source_index > 1 {
                 bail!("BKTR relocation entry invalid bucket={bucket} entry={i}");
             }
+            if (i == 0 && v as u64 != previous_end) || v >= bucket_end {
+                bail!("BKTR relocation entry outside leaf bounds: bucket={bucket} entry={i}");
+            }
             entries.push(BktrRelocationEntry {
                 virtual_offset: v as u64,
                 source_offset: source as u64,
                 from_patch: source_index == 1,
             });
         }
+        previous_end = bucket_end as u64;
     }
-    if entries.len() != total_count
+    if previous_end != virtual_size
+        || entries.len() != total_count
         || entries.first().map(|entry| entry.virtual_offset) != Some(0)
         || entries
             .last()
@@ -342,6 +525,9 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
     if tree_offset == 0 && entries.iter().any(|entry| entry.from_patch) {
         bail!("BKTR zero-offset relocation references absent patch data");
     }
+    validate_declared_root_offsets(&tree[..NODE_SIZE], bucket_count, |i| {
+        entries[i * per_node].virtual_offset
+    })?;
     Ok(BktrRelocationTable {
         virtual_size,
         entries,
@@ -381,6 +567,26 @@ pub fn collect_from_reader<R: Read + Seek>(
     fs_header: &[u8],
     section_key: &[u8; 16],
 ) -> Result<BktrSectionInfo> {
+    collect_from_reader_inner(
+        reader,
+        nca_base,
+        nca_size,
+        section_offset,
+        section_size,
+        fs_header,
+        Some(section_key),
+    )
+}
+
+fn collect_from_reader_inner<R: Read + Seek>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs_header: &[u8],
+    section_key: Option<&[u8; 16]>,
+) -> Result<BktrSectionInfo> {
     if fs_header.len() < 0x200 {
         bail!("BKTR FS header가 0x200보다 짧습니다");
     }
@@ -398,7 +604,7 @@ pub fn collect_from_reader<R: Read + Seek>(
         ensure!(
             bktr_offset == 0
                 && fs_header[5] == 1
-                && verify_patch_metadata_integrity(
+                && verify_patch_metadata_integrity_inner(
                     reader,
                     nca_base,
                     nca_size,
@@ -464,6 +670,26 @@ pub fn collect_from_reader<R: Read + Seek>(
     let entry_abs_in_nca = section_offset
         .checked_add(entry_rel)
         .context("BKTR entry absolute offset 오버플로")?;
+    // Read and validate the root as well as the leaves. A zero-filled
+    // root is the historical leaf-only compatibility layout; a declared
+    // root must agree with every validated leaf.
+    ensure!(
+        node_storage_size == NODE_SIZE,
+        "BKTR crypto multi-level root unsupported"
+    );
+    let root_abs = section_offset
+        .checked_add(enc_tree_offset)
+        .context("BKTR root offset overflow")?;
+    let mut root = vec![0u8; NODE_SIZE];
+    reader.seek(SeekFrom::Start(
+        nca_base
+            .checked_add(root_abs)
+            .context("BKTR root source offset overflow")?,
+    ))?;
+    reader.read_exact(&mut root)?;
+    if let Some(key) = section_key {
+        nca_ctr_xcrypt_range(&mut root, key, &normal_section_counter(fs_header), root_abs)?;
+    }
     let mut entry_storage = vec![0u8; entry_storage_size];
     reader.seek(SeekFrom::Start(
         nca_base
@@ -476,32 +702,77 @@ pub fn collect_from_reader<R: Read + Seek>(
     for i in 0..8 {
         normal_counter[i] = fs_header[FS_COUNTER_OFFSET + 7 - i];
     }
-    nca_ctr_xcrypt_range(
-        &mut entry_storage,
-        section_key,
-        &normal_counter,
-        entry_abs_in_nca,
-    )?;
+    if let Some(key) = section_key {
+        nca_ctr_xcrypt_range(&mut entry_storage, key, &normal_counter, entry_abs_in_nca)?;
+    }
 
     // BucketTree stores its entries in physical, ascending order. Sorting
     // untrusted records can hide swapped or damaged encryption leaves and
     // select the wrong CTR-EX generation for a patched physical span.
-    let entries = parse_entry_storage(&entry_storage, entry_count)?;
-    if entries.first().map(|entry| entry.offset) != Some(0) {
-        bail!("BKTR 첫 entry가 0에서 시작하지 않습니다");
+    // The complete CTR-EX data storage can include the indirect table.
+    // Its upper bound is then aes_ctr_ex_offset, not indirect_offset
+    // (Atmosphere-libs CreateAesCtrExStorage, and real legacy samples).
+    // Retain the historically verified payload-only tree representation.
+    let declared_root = root.iter().any(|&b| b != 0);
+    let crypto_end = if declared_root {
+        let end = LittleEndian::read_u64(&root[8..16]);
+        ensure!(
+            end == bktr_offset || end == enc_tree_offset,
+            "BKTR crypto root end {end} does not match payload {bktr_offset} or encrypted data {enc_tree_offset}"
+        );
+        end
+    } else {
+        bktr_offset
+    };
+    let mut entries = parse_entry_storage(&entry_storage, entry_count, crypto_end)?;
+    ensure!(
+        entries.first().map(|entry| entry.offset) == Some(0),
+        "BKTR first entry is not zero"
+    );
+    ensure!(
+        entries
+            .windows(2)
+            .all(|pair| pair[0].offset < pair[1].offset),
+        "BKTR crypto entries are not increasing"
+    );
+    if declared_root {
+        let sets = entry_set_count(entry_count)?;
+        ensure!(
+            LittleEndian::read_u32(&root[0..4]) == 0
+                && LittleEndian::read_u32(&root[4..8]) as usize == sets,
+            "BKTR crypto root does not match physical leaf range"
+        );
+        validate_declared_root_offsets(&root, sets, |i| {
+            entries[i * entry_count_per_node()].offset
+        })?;
+    }
+    if crypto_end > bktr_offset {
+        // The separate indirect-table reader uses normal CTR. Verify
+        // that every CTR-EX mapping spanning that metadata is exactly
+        // equivalent before discarding the non-payload suffix.
+        let generation =
+            LittleEndian::read_u32(&fs_header[FS_COUNTER_OFFSET..FS_COUNTER_OFFSET + 4]);
+        for (i, e) in entries.iter().enumerate() {
+            let end = entries.get(i + 1).map_or(crypto_end, |next| next.offset);
+            if e.offset < crypto_end && end > bktr_offset {
+                ensure!(
+                    e.encrypted && e.generation == generation,
+                    "BKTR indirect metadata crypto differs from normal CTR"
+                );
+            }
+        }
+        entries.retain(|e| e.offset < bktr_offset || (bktr_offset == 0 && e.offset == 0));
     }
     if bktr_offset == 0 {
         ensure!(
             entries.len() == 1 && entries[0].offset == 0,
             "BKTR empty physical patch requires one zero-offset crypto entry"
         );
-    } else if entries.iter().any(|entry| entry.offset >= bktr_offset) {
-        bail!("BKTR entry가 데이터 영역 밖을 가리킵니다");
-    }
-    for pair in entries.windows(2) {
-        if pair[0].offset >= pair[1].offset {
-            bail!("BKTR entry offset이 증가하지 않습니다");
-        }
+    } else {
+        ensure!(
+            entries.iter().all(|entry| entry.offset < bktr_offset),
+            "BKTR entry outside payload"
+        );
     }
 
     let secure_value =
@@ -515,6 +786,51 @@ pub fn collect_from_reader<R: Read + Seek>(
     })
 }
 
+/// Plaintext NCA exported by LibHac retains its CTR-EX descriptor and
+/// both lookup tables, but its physical data and metadata are already
+/// clear. Reuse the complete table validators, then use an inert crypto map.
+pub(crate) fn collect_clear_ctr_ex<R: Read + Seek>(
+    reader: &mut R,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs: &[u8],
+) -> Result<(BktrRelocationTable, BktrSectionInfo)> {
+    ensure!(
+        fs.len() == 0x200
+            && fs[2..4] == [0, 3]
+            && (fs[4] == 4 || supports_skip_hash_indirect(fs, section_size))
+            && fs[0xc8..0xe8].iter().any(|&b| b != 0),
+        "Clear CTR-EX requires authenticated RomFS"
+    );
+    verify_patch_metadata_integrity_inner(
+        reader,
+        0,
+        nca_size,
+        section_offset,
+        section_size,
+        fs,
+        None,
+    )?;
+    let relocation = collect_relocations_from_reader_inner(
+        reader,
+        0,
+        nca_size,
+        section_offset,
+        section_size,
+        fs,
+        None,
+    )?;
+    let mut crypto =
+        collect_from_reader_inner(reader, 0, nca_size, section_offset, section_size, fs, None)?;
+    crypto.entries = vec![AesCtrExEntry {
+        offset: 0,
+        encrypted: false,
+        generation: 0,
+    }];
+    Ok((relocation, crypto))
+}
+
 pub fn aes_ctr_ex_counter(secure_value: u32, generation: u32) -> [u8; 16] {
     let mut counter = [0u8; 16];
     counter[..4].copy_from_slice(&secure_value.to_be_bytes());
@@ -522,10 +838,47 @@ pub fn aes_ctr_ex_counter(secure_value: u32, generation: u32) -> [u8; 16] {
     counter
 }
 
-fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesCtrExEntry>> {
+/// Older leaf-only fixtures omit the root offset list. If a list is
+/// present, it must agree with the already validated first entry per leaf.
+pub(crate) fn validate_declared_root_offsets(
+    root: &[u8],
+    buckets: usize,
+    first_offset: impl Fn(usize) -> u64,
+) -> Result<()> {
+    let len = buckets
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(NODE_HEADER_SIZE))
+        .context("BucketTree root length overflow")?;
+    let list = root
+        .get(NODE_HEADER_SIZE..len)
+        .context("BucketTree root offsets truncated")?;
+    if list.iter().any(|&b| b != 0) {
+        for (i, chunk) in list.as_chunks::<8>().0.iter().enumerate() {
+            ensure!(
+                LittleEndian::read_u64(chunk) == first_offset(i),
+                "BucketTree root/leaf offset mismatch at {i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_entry_storage(
+    data: &[u8],
+    total_entry_count: usize,
+    physical_end: u64,
+) -> Result<Vec<AesCtrExEntry>> {
     let set_count = entry_set_count(total_entry_count)?;
     let max_per_node = entry_count_per_node();
     let mut entries = Vec::with_capacity(total_entry_count);
+    // Legacy fixtures and some older indexes omit all leaf end fields.
+    // Once any boundary is declared, however, every leaf must agree
+    // with adjacent spans and with the physical patch-data limit.
+    let declared = (0..set_count).any(|i| {
+        data.get(i * NODE_SIZE + 8..i * NODE_SIZE + 16)
+            .is_some_and(|raw| raw.iter().any(|&b| b != 0))
+    });
+    let mut previous_end = 0u64;
     for set_index in 0..set_count {
         let set_offset = set_index
             .checked_mul(NODE_SIZE)
@@ -538,8 +891,18 @@ fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesC
         if node_index != set_index as i32 {
             bail!("BKTR entry set index 불일치: {node_index} != {set_index}");
         }
-        if node_count <= 0 || node_count as usize > max_per_node {
+        if node_count <= 0
+            || node_count as usize
+                != (total_entry_count - set_index * max_per_node).min(max_per_node)
+        {
             bail!("BKTR entry set count 범위 오류: {node_count}");
+        }
+        let leaf_end = LittleEndian::read_u64(&header[8..16]);
+        if declared {
+            ensure!(
+                leaf_end > previous_end && leaf_end <= physical_end,
+                "BKTR crypto leaf end {leaf_end} exceeds physical bounds {physical_end}"
+            );
         }
         let entry_base = set_offset + NODE_HEADER_SIZE;
         for local_index in 0..node_count as usize {
@@ -550,6 +913,13 @@ fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesC
             let virtual_offset = LittleEndian::read_i64(&raw[0..8]);
             if virtual_offset < 0 {
                 bail!("BKTR entry offset이 음수입니다");
+            }
+            if declared {
+                ensure!(
+                    (virtual_offset as u64) < leaf_end
+                        && (local_index != 0 || virtual_offset as u64 == previous_end),
+                    "BKTR crypto leaf boundary is discontinuous"
+                );
             }
             let encrypted = match raw[8] {
                 0 => true,
@@ -562,14 +932,13 @@ fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesC
                 encrypted,
                 generation,
             });
-            if entries.len() == total_entry_count {
-                break;
-            }
         }
-        if entries.len() == total_entry_count {
-            break;
-        }
+        previous_end = leaf_end;
     }
+    ensure!(
+        !declared || previous_end == physical_end,
+        "BKTR crypto leaves do not cover the physical patch"
+    );
     if entries.len() != total_entry_count {
         bail!(
             "BKTR entry count 불일치: {} != {total_entry_count}",
@@ -737,6 +1106,51 @@ mod tests {
     }
 
     #[test]
+    fn stage360_crypto_index_may_cover_normal_ctr_indirect_metadata() -> Result<()> {
+        use std::io::Cursor;
+        let mut fs = tree_header(0x4000, 0x8000, 0xc000, 0x8000);
+        fs[PATCH_ENC_HEADER..PATCH_ENC_HEADER + 4].copy_from_slice(b"BKTR");
+        fs[PATCH_ENC_HEADER + 4..PATCH_ENC_HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
+        fs[PATCH_ENC_HEADER + 8..PATCH_ENC_HEADER + 12].copy_from_slice(&2u32.to_le_bytes());
+        fs[FS_COUNTER_OFFSET..FS_COUNTER_OFFSET + 4].copy_from_slice(&9u32.to_le_bytes());
+        let mut clear = vec![0u8; 0x14000];
+        let root = 0xc000;
+        let leaf = 0x10000;
+        clear[root + 4..root + 8].copy_from_slice(&1u32.to_le_bytes());
+        clear[root + 8..root + 16].copy_from_slice(&0xc000u64.to_le_bytes());
+        clear[leaf + 4..leaf + 8].copy_from_slice(&2u32.to_le_bytes());
+        clear[leaf + 8..leaf + 16].copy_from_slice(&0xc000u64.to_le_bytes());
+        clear[leaf + 0x1c..leaf + 0x20].copy_from_slice(&7u32.to_le_bytes());
+        clear[leaf + 0x20..leaf + 0x28].copy_from_slice(&0x4000u64.to_le_bytes());
+        clear[leaf + 0x2c..leaf + 0x30].copy_from_slice(&9u32.to_le_bytes());
+        let key = [0x5a; 16];
+        let parse = |mut data: Vec<u8>| {
+            nca_ctr_xcrypt_range(
+                &mut data[root..],
+                &key,
+                &normal_section_counter(&fs),
+                root as u64,
+            )?;
+            collect_from_reader(&mut Cursor::new(data), 0, 0x14000, 0, 0x14000, &fs, &key)
+        };
+        let parsed = parse(clear.clone())?;
+        assert_eq!(parsed.bktr_offset, 0x4000);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].generation, 7);
+        let mut wrong_generation = clear.clone();
+        wrong_generation[leaf + 0x2c..leaf + 0x30].copy_from_slice(&8u32.to_le_bytes());
+        assert!(parse(wrong_generation).is_err());
+        let mut clear_metadata = clear.clone();
+        clear_metadata[leaf + 0x28] = 1;
+        assert!(parse(clear_metadata).is_err());
+        let mut bad_end = clear;
+        bad_end[root + 8..root + 16].copy_from_slice(&0xd000u64.to_le_bytes());
+        bad_end[leaf + 8..leaf + 16].copy_from_slice(&0xd000u64.to_le_bytes());
+        assert!(parse(bad_end).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn stage23_multiple_crypto_leaves_reject_swapped_generation_records() -> Result<()> {
         use std::io::Cursor;
         let per = entry_count_per_node();
@@ -766,6 +1180,10 @@ mod tests {
         let parsed = collect_from_reader(&mut source, 0, size, 0, size, &fs, &key)?;
         assert_eq!(parsed.entries.len(), count);
         assert_eq!(parsed.entries[per].offset, (per * ENTRY_SIZE) as u64);
+        let mut extra = clear.clone();
+        extra[0x14004..0x14008].copy_from_slice(&2i32.to_le_bytes());
+        nca_ctr_xcrypt_range(&mut extra[0xc000..], &key, &[0u8; 16], 0xc000)?;
+        assert!(collect_from_reader(&mut Cursor::new(extra), 0, size, 0, size, &fs, &key).is_err());
         let mut damaged = clear;
         let first = 0x10000 + NODE_HEADER_SIZE;
         let second = first + ENTRY_SIZE;
@@ -817,6 +1235,26 @@ mod tests {
         assert_eq!(parsed.entries.len(), count);
         assert_eq!(parsed.virtual_size, virtual_size);
         assert_eq!(parsed.entries[per].virtual_offset, (per as u64) * 0x10);
+        for (at, end) in [
+            (0x8008, (per as u64) * 0x10 + 1),
+            (0xc008, virtual_size - 1),
+        ] {
+            let mut invalid = clear.clone();
+            invalid[at..at + 8].copy_from_slice(&end.to_le_bytes());
+            nca_ctr_xcrypt_range(&mut invalid[0x4000..0x10000], &key, &[0u8; 16], 0x4000)?;
+            assert!(
+                collect_relocations_from_reader(
+                    &mut Cursor::new(invalid),
+                    0,
+                    size,
+                    0,
+                    size,
+                    &fs,
+                    &key
+                )
+                .is_err()
+            );
+        }
         let mut damaged = clear;
         let next_leaf = 0xc000 + NODE_HEADER_SIZE;
         damaged[next_leaf..next_leaf + 8].copy_from_slice(&0u64.to_le_bytes());
@@ -828,4 +1266,17 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stage274_declared_root_offsets_match_leaf_starts() -> Result<()> {
+    let mut root = [0u8; 0x4000];
+    validate_declared_root_offsets(&root, 2, |i| i as u64 * 4096)?;
+    root[24..32].copy_from_slice(&4096u64.to_le_bytes());
+    validate_declared_root_offsets(&root, 2, |i| i as u64 * 4096)?;
+    root[24] ^= 1;
+    assert!(validate_declared_root_offsets(&root, 2, |i| i as u64 * 4096).is_err());
+    assert!(validate_declared_root_offsets(&root[..23], 2, |_| 0).is_err());
+    Ok(())
 }

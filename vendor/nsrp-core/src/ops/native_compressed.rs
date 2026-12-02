@@ -13,19 +13,193 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
-    io::{self, Read, Seek, SeekFrom},
-    sync::Arc,
+    io::{self, Read, Seek, SeekFrom, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const NODE_SIZE: usize = 0x4000;
 const RECORD_SIZE: usize = 0x18;
 const MAX_BLOCK: usize = 0x10000;
-// NSRP f990b29: at most four validated decoded blocks (256 KiB per reader).
+// Four independently validated blocks (at most 256 KiB per reader).
+// Nearby file boundaries and revisits need not repeat physical reads/LZ4.
 const DECODE_CACHE_BLOCKS: usize = 4;
 const MAX_IMAGE: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_INDEX_ENTRIES: usize = 1_000_000;
 const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Encode an independent LZ4 block using a bounded four-byte match table.
+/// The final five bytes are always literals and the final match starts at
+/// least twelve bytes before the end, as required by the LZ4 block format.
+/// No external codec or executable is needed.
+fn encode_lz4_block(src: &[u8], table: &mut [usize], out: &mut Vec<u8>) {
+    fn length(out: &mut Vec<u8>, mut n: usize) {
+        while n >= 255 {
+            out.push(255);
+            n -= 255;
+        }
+        out.push(n as u8);
+    }
+    table.fill(usize::MAX);
+    out.clear();
+    let mut anchor = 0usize;
+    let mut i = 0usize;
+    while i + 12 <= src.len() {
+        let word = u32::from_le_bytes(src[i..i + 4].try_into().unwrap());
+        let hash = (word.wrapping_mul(0x9e3779b1) >> 16) as usize;
+        let prior = std::mem::replace(&mut table[hash], i);
+        if prior == usize::MAX
+            || i - prior > u16::MAX as usize
+            || src[prior..prior + 4] != src[i..i + 4]
+        {
+            i += 1;
+            continue;
+        }
+        let mut matched = 4;
+        while i + matched < src.len() - 5 && src[prior + matched] == src[i + matched] {
+            matched += 1;
+        }
+        let literals = i - anchor;
+        let m = matched - 4;
+        out.push(((literals.min(15) << 4) | m.min(15)) as u8);
+        if literals >= 15 {
+            length(out, literals - 15);
+        }
+        out.extend_from_slice(&src[anchor..i]);
+        out.extend_from_slice(&((i - prior) as u16).to_le_bytes());
+        if m >= 15 {
+            length(out, m - 15);
+        }
+        i += matched;
+        anchor = i;
+    }
+    let literals = src.len() - anchor;
+    out.push((literals.min(15) << 4) as u8);
+    if literals >= 15 {
+        length(out, literals - 15);
+    }
+    out.extend_from_slice(&src[anchor..]);
+}
+
+/// Description of a compressed physical data layer (data + BucketTree).
+/// Only use this after the caller has built a fully verified logical image.
+pub(crate) struct EncodedStorage {
+    pub(crate) size: u64,
+    pub(crate) index_offset: u64,
+    pub(crate) index_bytes: u64,
+    pub(crate) entry_count: u32,
+}
+
+impl EncodedStorage {
+    pub(crate) fn write_descriptor(&self, fs: &mut [u8]) {
+        fs[0x178..0x1a0].fill(0);
+        fs[0x178..0x180].copy_from_slice(&self.index_offset.to_le_bytes());
+        fs[0x180..0x188].copy_from_slice(&self.index_bytes.to_le_bytes());
+        fs[0x188..0x18c].copy_from_slice(b"BKTR");
+        fs[0x18c..0x190].copy_from_slice(&1u32.to_le_bytes());
+        fs[0x190..0x194].copy_from_slice(&self.entry_count.to_le_bytes());
+    }
+}
+
+/// Write a compact physical data layer in bounded 64 KiB blocks. The caller
+/// supplies private scratch output, not an existing published archive. Return
+/// None if compression plus the index would not save bytes. In that case the
+/// scratch output is disposable and the original logical image is retained.
+pub(crate) fn encode_storage<R: Read, W: Write>(
+    source: &mut R,
+    length: u64,
+    output: &mut W,
+    cancel: &AtomicBool,
+) -> Result<Option<EncodedStorage>> {
+    ensure!(
+        (1..=MAX_IMAGE).contains(&length),
+        "Compression logical size outside supported range"
+    );
+    let count = usize::try_from(length.div_ceil(MAX_BLOCK as u64))?;
+    let per_leaf = (NODE_SIZE - 0x10) / RECORD_SIZE;
+    let buckets = count.div_ceil(per_leaf);
+    let index_bytes = (buckets + 1) * NODE_SIZE;
+    if index_bytes > MAX_INDEX_BYTES
+        || buckets > (NODE_SIZE - 0x10) / 8
+        || count > MAX_INDEX_ENTRIES
+        || index_bytes as u64 >= length
+    {
+        return Ok(None);
+    }
+    let mut index = vec![0u8; index_bytes];
+    index[4..8].copy_from_slice(&(buckets as u32).to_le_bytes());
+    index[8..16].copy_from_slice(&length.to_le_bytes());
+    let mut buffer = vec![0u8; MAX_BLOCK];
+    let mut dictionary = vec![usize::MAX; 65536];
+    let mut encoded = Vec::with_capacity(MAX_BLOCK + 512);
+    let mut physical = 0u64;
+    for i in 0..count {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let logical = i as u64 * MAX_BLOCK as u64;
+        let n = (length - logical).min(MAX_BLOCK as u64) as usize;
+        source.read_exact(&mut buffer[..n])?;
+        let block = &buffer[..n];
+        let bucket = i / per_leaf;
+        let leaf = (bucket + 1) * NODE_SIZE;
+        if i % per_leaf == 0 {
+            let root_at = 0x10 + bucket * 8;
+            index[root_at..root_at + 8].copy_from_slice(&logical.to_le_bytes());
+            index[leaf..leaf + 4].copy_from_slice(&(bucket as u32).to_le_bytes());
+            index[leaf + 4..leaf + 8]
+                .copy_from_slice(&((count - i).min(per_leaf) as u32).to_le_bytes());
+            let end = (logical + per_leaf as u64 * MAX_BLOCK as u64).min(length);
+            index[leaf + 8..leaf + 16].copy_from_slice(&end.to_le_bytes());
+        }
+        let at = leaf + 0x10 + (i % per_leaf) * RECORD_SIZE;
+        index[at..at + 8].copy_from_slice(&logical.to_le_bytes());
+        // Keep the first block plain, including small filesystem headers.
+        let mut kind = 0u8;
+        let mut payload = block;
+        if i != 0 {
+            if block.iter().all(|b| *b == 0) {
+                kind = 1;
+                payload = &[];
+            } else {
+                encode_lz4_block(block, &mut dictionary, &mut encoded);
+                let padding = (16 - physical % 16) % 16;
+                if encoded.len() as u64 + padding < n as u64 {
+                    output.write_all(&[0; 16][..padding as usize])?;
+                    physical += padding;
+                    kind = 3;
+                    payload = &encoded;
+                }
+            }
+        }
+        index[at + 8..at + 16].copy_from_slice(&physical.to_le_bytes());
+        index[at + 16] = kind;
+        index[at + 20..at + 24].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+        output.write_all(payload)?;
+        physical += payload.len() as u64;
+        // Physical storage only grows, so there is no later savings once
+        // the maximum possible final size has already been reached.
+        if physical + index_bytes as u64 >= length {
+            return Ok(None);
+        }
+    }
+    let padding = (512 - physical % 512) % 512;
+    let index_offset = physical + padding;
+    let size = index_offset + index_bytes as u64;
+    if size >= length {
+        return Ok(None);
+    }
+    output.write_all(&[0; 512][..padding as usize])?;
+    output.write_all(&index)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    Ok(Some(EncodedStorage {
+        size,
+        index_offset,
+        index_bytes: index_bytes as u64,
+        entry_count: count as u32,
+    }))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Compression {
@@ -46,8 +220,11 @@ pub(crate) struct CompressedBktrReader<R> {
     source: R,
     data_offset: u64,
     logical_size: u64,
+    physical_virtual_size: u64,
     entries: Arc<[Entry]>,
     position: u64,
+    mapping_hint: usize,
+    source_next: Option<u64>,
     cached: VecDeque<(usize, Vec<u8>)>,
     cache_limit: usize,
     compressed_scratch: Vec<u8>,
@@ -126,25 +303,40 @@ pub(crate) fn validate_compressed_bktr_layout(
     fs: &[u8],
     physical_virtual_size: u64,
 ) -> Result<CompressedBktrLayout> {
-    validate_compressed_bktr_layout_inner(fs, physical_virtual_size, false)
+    validate_compressed_bktr_layout_inner(fs, physical_virtual_size, false, false)
 }
 
-/// Use only after BktrVirtualReader::open has authenticated the patch's
-/// metadata SHA and its entire lookup-table IVFC hash hierarchy.
+/// Called only after the patch's metadata SHA and every lookup-table IVFC
+/// block have been authenticated by verify_patch_metadata_integrity. The
+/// compressed index still undergoes all usual independent bounds checks.
 pub(crate) fn validate_compressed_bktr_layout_after_verified_patch(
     fs: &[u8],
     physical_virtual_size: u64,
 ) -> Result<CompressedBktrLayout> {
-    validate_compressed_bktr_layout_inner(fs, physical_virtual_size, true)
+    validate_compressed_bktr_layout_inner(fs, physical_virtual_size, true, false)
+}
+
+/// The same bounded CompressionStorage geometry is supported on a
+/// standalone plain/CTR/XTS RomFS or authenticated PartitionFS. Never treat sparse or indirect storage as
+/// a standalone physical reader.
+pub(crate) fn validate_standalone_compressed_layout(
+    fs: &[u8],
+    physical_size: u64,
+) -> Result<CompressedBktrLayout> {
+    validate_compressed_bktr_layout_inner(fs, physical_size, false, true)
 }
 
 fn validate_compressed_bktr_layout_inner(
     fs: &[u8],
     physical_virtual_size: u64,
     verified_patch_metadata: bool,
+    standalone: bool,
 ) -> Result<CompressedBktrLayout> {
-    ensure!(fs.len() == 0x200, "compressed BKTR header truncated");
-    let metadata_supported = match fs[5] {
+    ensure!(
+        fs.len() == 0x200,
+        "compressed BKTR filesystem header truncated"
+    );
+    let metadata_storage_supported = match fs[5] {
         0 => fs[0x1a0..0x200].iter().all(|&b| b == 0),
         1 if verified_patch_metadata => {
             u64::from_le_bytes(fs[0x1a8..0x1b0].try_into()?) == 0xe8
@@ -153,23 +345,55 @@ fn validate_compressed_bktr_layout_inner(
         }
         _ => false,
     };
+    let crypto_supported = if standalone {
+        matches!(fs[4], 1..=3)
+            && fs[5] == 0
+            && fs[0x100..0x140].iter().all(|&b| b == 0)
+            && (fs[4] != 2 || fs[0x140..0x148].iter().all(|&b| b == 0))
+    } else {
+        fs[4] == 4
+            || (fs[4] == 6
+                && verified_patch_metadata
+                && fs[5] == 0
+                && fs[0xc8..0xe8].iter().any(|&b| b != 0))
+    };
+    let partition = standalone
+        && (fs[2], fs[3]) == (1, 2)
+        && read_u32(fs, 0x2c)? == 2
+        && fs[8..40].iter().any(|b| *b != 0);
     ensure!(
-        (fs[2], fs[3], fs[4]) == (0, 3, 4)
-            && metadata_supported
-            && &fs[8..12] == b"IVFC"
+        (partition || ((fs[2], fs[3]) == (0, 3) && &fs[8..12] == b"IVFC"))
+            && crypto_supported
+            && metadata_storage_supported
             && fs[0x148..0x178].iter().all(|&b| b == 0)
             && fs[0x194..0x1a0].iter().all(|&b| b == 0),
         "unsupported compressed BKTR filesystem"
     );
-    let levels = read_u32(fs, 0x14)?;
-    ensure!((2..=7).contains(&levels), "invalid compressed IVFC levels");
-    let level_at = 0x18 + (levels as usize - 2) * 0x18;
+    let level_at = if partition {
+        0x40
+    } else {
+        let levels = read_u32(fs, 0x14)?;
+        ensure!((2..=7).contains(&levels), "invalid compressed IVFC levels");
+        0x18 + (levels as usize - 2) * 0x18
+    };
     let data_offset = read_u64(fs, level_at)?;
     let physical_data_size = read_u64(fs, level_at + 8)?;
+    let data_end = data_offset
+        .checked_add(physical_data_size)
+        .context("compressed data-layer end overflow")?;
+    // Real compressed NCAs can pad the declared IVFC data end up to the
+    // next 16 KiB media-storage boundary. The padding is not part of the
+    // compression index or the logical image. Require a declared digest
+    // for the newly admitted geometry; preserve exact-size fixtures.
+    let aligned_end = data_end.checked_add(0x3fff).map(|n| n & !0x3fff);
     ensure!(
-        data_offset.checked_add(physical_data_size) == Some(physical_virtual_size),
-        "compressed data-level range mismatch"
+        data_end == physical_virtual_size
+            || (!partition
+                && fs[0xc8..0xe8].iter().any(|&b| b != 0)
+                && aligned_end == Some(physical_virtual_size)),
+        "compressed data-level range mismatch: data_end={data_end} storage={physical_virtual_size}"
     );
+
     let index_offset = read_u64(fs, 0x178)?;
     let index_size = read_u64(fs, 0x180)?;
     let entry_count = read_u32(fs, 0x190)? as usize;
@@ -209,8 +433,11 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
             source,
             data_offset: index.data_offset,
             logical_size: index.logical_size,
+            physical_virtual_size: index.physical_virtual_size,
             entries: Arc::clone(&index.entries),
             position: 0,
+            mapping_hint: 0,
+            source_next: None,
             cached: VecDeque::new(),
             cache_limit: DECODE_CACHE_BLOCKS,
             compressed_scratch: Vec::new(),
@@ -223,17 +450,24 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
 
     #[cfg(test)]
     pub(crate) fn open(source: R, fs: &[u8], physical_virtual_size: u64) -> Result<Self> {
-        Self::open_with_verified_patch(source, fs, physical_virtual_size, false)
+        Self::open_with_layout(source, fs, physical_virtual_size, false, false)
     }
 
-    fn open_with_verified_patch(
+    pub(crate) fn open_standalone(source: R, fs: &[u8], physical_size: u64) -> Result<Self> {
+        Self::open_with_layout(source, fs, physical_size, false, true)
+    }
+
+    fn open_with_layout(
         mut source: R,
         fs: &[u8],
         physical_virtual_size: u64,
         verified_patch_metadata: bool,
+        standalone: bool,
     ) -> Result<Self> {
         let started = Instant::now();
-        let layout = if verified_patch_metadata {
+        let layout = if standalone {
+            validate_standalone_compressed_layout(fs, physical_virtual_size)?
+        } else if verified_patch_metadata {
             validate_compressed_bktr_layout_after_verified_patch(fs, physical_virtual_size)?
         } else {
             validate_compressed_bktr_layout(fs, physical_virtual_size)?
@@ -283,11 +517,14 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
                     _ => anyhow::bail!("unsupported compressed BKTR compression type"),
                 };
                 ensure!(
-                    virtual_offset >= 0
-                        && physical_offset >= 0
-                        && leaf[at + 0x11..at + 0x14].iter().all(|&b| b == 0),
-                    "compressed BKTR mapping has invalid signed offset or flags"
+                    virtual_offset >= 0 && physical_offset >= 0,
+                    "compressed BKTR mapping has invalid signed offset"
                 );
+                // The three bytes after the one-byte CompressionType are
+                // structure alignment padding, not flags. Real compressed
+                // NCA entries can contain nonzero padding. All meaningful
+                // fields still receive strict range, ordering, size,
+                // compression-type and authenticated-section validation.
                 if bucket > 0 && i == 0 {
                     ensure!(
                         virtual_offset as u64 == previous_bucket_end,
@@ -323,6 +560,11 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
                     .all(|w| w[0].virtual_offset < w[1].virtual_offset),
             "compressed BKTR mappings are not strictly ordered"
         );
+        crate::formats::bktr::validate_declared_root_offsets(
+            &index[..NODE_SIZE],
+            bucket_count,
+            |i| entries[i * per_leaf].virtual_offset,
+        )?;
         for (i, entry) in entries.iter().enumerate() {
             let end = entries
                 .get(i + 1)
@@ -374,11 +616,11 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
         self.logical_size
     }
 
-    pub(crate) fn shared_index(&self, physical_virtual_size: u64) -> CompressedBktrIndex {
+    pub(crate) fn shared_index(&self) -> CompressedBktrIndex {
         CompressedBktrIndex {
             data_offset: self.data_offset,
             logical_size: self.logical_size,
-            physical_virtual_size,
+            physical_virtual_size: self.physical_virtual_size,
             entries: Arc::clone(&self.entries),
         }
     }
@@ -397,14 +639,15 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
 }
 
 impl CompressedBktrReader<super::native_bktr::BktrVirtualReader> {
-    /// Authenticated patch readers are constructed only after verifying
-    /// the metadata SHA and the complete IVFC lookup-table hash chain.
+    /// A BktrVirtualReader can only be created after verification of the
+    /// authenticated metadata IVFC chain (when present). Ordinary Read+Seek
+    /// handles cannot bypass this proof by setting a boolean.
     pub(crate) fn open_from_verified_bktr(
         source: super::native_bktr::BktrVirtualReader,
         fs: &[u8],
         physical_virtual_size: u64,
     ) -> Result<Self> {
-        Self::open_with_verified_patch(source, fs, physical_virtual_size, true)
+        Self::open_with_layout(source, fs, physical_virtual_size, true, false)
     }
 }
 
@@ -416,7 +659,8 @@ fn expand_lz4_into(src: &[u8], expected: usize, out: &mut Vec<u8>) -> io::Result
     }
     out.clear();
     if out.capacity() < expected {
-        out.reserve(expected);
+        out.try_reserve_exact(expected)
+            .map_err(|_| io::Error::other("LZ4 output allocation failed"))?;
     }
     let mut at = 0usize;
     while at < src.len() {
@@ -509,16 +753,38 @@ fn expand_lz4_block(src: &[u8], expected: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Each compressed reader owns its source cursor. Reuse it only after a
+/// successful complete read, and discard the hint before any fallible I/O.
+fn read_physical_at<R: Read + Seek>(
+    source: &mut R,
+    next: &mut Option<u64>,
+    absolute: u64,
+    output: &mut [u8],
+) -> io::Result<()> {
+    let end = absolute
+        .checked_add(output.len() as u64)
+        .ok_or_else(|| io::Error::other("compressed BKTR physical read overflow"))?;
+    let contiguous = next.take() == Some(absolute);
+    if !contiguous {
+        source.seek(SeekFrom::Start(absolute))?;
+    }
+    source.read_exact(output)?;
+    *next = Some(end);
+    Ok(())
+}
+
 impl<R: Read + Seek> Read for CompressedBktrReader<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() || self.position >= self.logical_size {
             return Ok(0);
         }
-        let index = self
-            .entries
-            .partition_point(|entry| entry.virtual_offset <= self.position)
-            .checked_sub(1)
-            .ok_or_else(|| io::Error::other("BKTR compressed position has no mapping"))?;
+        let index = super::native_bktr::span_index(
+            &self.entries,
+            self.position,
+            self.logical_size,
+            &mut self.mapping_hint,
+            |entry| entry.virtual_offset,
+        )?;
         let entry = self.entries[index];
         let end = self
             .entries
@@ -531,9 +797,17 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
         match entry.compression {
             Compression::Plain => {
                 let started = self.profile.as_ref().map(|_| Instant::now());
-                let physical = self.data_offset + entry.physical_offset + relative;
-                self.source.seek(SeekFrom::Start(physical))?;
-                self.source.read_exact(&mut bytes[..take])?;
+                let physical = self
+                    .data_offset
+                    .checked_add(entry.physical_offset)
+                    .and_then(|v| v.checked_add(relative))
+                    .ok_or_else(|| io::Error::other("compressed BKTR plain offset overflow"))?;
+                read_physical_at(
+                    &mut self.source,
+                    &mut self.source_next,
+                    physical,
+                    &mut bytes[..take],
+                )?;
                 if let (Some(at), Some(p)) = (started, self.profile.as_mut()) {
                     p.plain_io += at.elapsed();
                 }
@@ -550,11 +824,20 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
                     }
                 } else {
                     let started = self.profile.as_ref().map(|_| Instant::now());
-                    let block = &mut self.compressed_scratch;
-                    block.resize(entry.physical_size as usize, 0);
-                    let physical = self.data_offset + entry.physical_offset;
-                    self.source.seek(SeekFrom::Start(physical))?;
-                    self.source.read_exact(block)?;
+                    let scratch = &mut self.compressed_scratch;
+                    let size = entry.physical_size as usize;
+                    if scratch.len() < size {
+                        scratch
+                            .try_reserve_exact(size - scratch.len())
+                            .map_err(|_| io::Error::other("LZ4 input allocation failed"))?;
+                        scratch.resize(size, 0);
+                    }
+                    let block = &mut scratch[..size];
+                    let physical = self
+                        .data_offset
+                        .checked_add(entry.physical_offset)
+                        .ok_or_else(|| io::Error::other("compressed BKTR block offset overflow"))?;
+                    read_physical_at(&mut self.source, &mut self.source_next, physical, block)?;
                     if let (Some(at), Some(p)) = (started, self.profile.as_mut()) {
                         p.encoded_io += at.elapsed();
                     }
@@ -614,6 +897,59 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn stage613_lz4_encoder_boundaries_and_incompressible_storage() -> Result<()> {
+        let mut table = vec![usize::MAX; 65536];
+        let mut encoded = Vec::new();
+        let mut state = 0x12345678u32;
+        for size in [1, 5, 11, 12, 15, 16, 255, 256, 4095, 65535, 65536] {
+            let random = (0..size)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as u8
+                })
+                .collect::<Vec<_>>();
+            for bytes in [
+                random,
+                vec![0x53; size],
+                (0..size).map(|i| (i % 127) as u8).collect(),
+            ] {
+                encode_lz4_block(&bytes, &mut table, &mut encoded);
+                assert_eq!(expand_lz4_block(&encoded, bytes.len())?, bytes);
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let random = (0..200000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            encode_storage(
+                &mut Cursor::new(&random),
+                random.len() as u64,
+                &mut Vec::new(),
+                &cancel
+            )?
+            .is_none()
+        );
+        assert!(
+            encode_storage(
+                &mut Cursor::new(&random),
+                random.len() as u64,
+                &mut Vec::new(),
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stage454_bounded_decode_cache_avoids_repeated_decompression() -> Result<()> {
         let data: Vec<u8> = (0..6u8)
             .flat_map(|value| [0x40, value, value, value, value])
@@ -646,6 +982,8 @@ mod tests {
                 assert!(reader.cached.len() <= limit);
             }
             counts.push(reader.profile.as_ref().unwrap().blocks);
+            // Eviction must retain the most recent entries and produce
+            // identical bytes when the discarded block is read again.
             for i in [4, 5, 0] {
                 reader.seek(SeekFrom::Start(i * 4))?;
                 let mut bytes = [0; 4];
@@ -656,54 +994,40 @@ mod tests {
         }
         assert_eq!(counts, [100, 4]);
         println!(
-            "NSL_STAGE203_DECODE_CACHE single={} bounded_four={}",
+            "STAGE454_DECODE_CACHE single={} bounded_four={}",
             counts[0], counts[1]
         );
         Ok(())
     }
 
     #[test]
-    fn stage36_authenticated_bktr_metadata_cannot_bypass_unverified_reader() -> Result<()> {
-        let (plain, data) = synthetic();
-        assert!(validate_compressed_bktr_layout(&plain, 0xa000).is_ok());
-        let mut authenticated = plain.clone();
-        authenticated[5] = 1;
-        authenticated[0x1a8..0x1b0].copy_from_slice(&0xe8u64.to_le_bytes());
-        authenticated[0x1b0] = 0x42;
-        // The new NSRP format uses a separate IVFC chain. Until the full
-        // authenticated-patch call chain is ported, never silently trust it.
-        assert!(validate_compressed_bktr_layout(&authenticated, 0xa000).is_err());
-        assert!(CompressedBktrReader::open(Cursor::new(data), &authenticated, 0xa000).is_err());
-        let mut malformed = plain;
-        malformed[0x194] = 1;
-        assert!(validate_compressed_bktr_layout(&malformed, 0xa000).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn stage37_authenticated_bktr_layout_requires_verified_path_and_exact_bounds() -> Result<()> {
+    fn stage41_authenticated_compressed_bktr_requires_verified_patch_path() -> Result<()> {
         let (plain, data) = synthetic();
         let mut authenticated = plain.clone();
         authenticated[5] = 1;
         authenticated[0x1a8..0x1b0].copy_from_slice(&0xe8u64.to_le_bytes());
         authenticated[0x1b0] = 0x42;
         assert!(validate_compressed_bktr_layout(&authenticated, 0xa000).is_err());
-        assert!(CompressedBktrReader::open(Cursor::new(data), &authenticated, 0xa000).is_err());
-        let layout = validate_compressed_bktr_layout_after_verified_patch(&authenticated, 0xa000)?;
-        assert_eq!(layout.index_bytes, 0x8000);
+        assert!(
+            CompressedBktrReader::open(Cursor::new(data.clone()), &authenticated, 0xa000).is_err(),
+            "An arbitrary Read+Seek must not bypass IVFC authentication"
+        );
+        let valid = validate_compressed_bktr_layout_after_verified_patch(&authenticated, 0xa000)?;
+        assert_eq!(valid.index_bytes, 0x8000);
 
-        let mut invalid = authenticated.clone();
-        invalid[0x1a8..0x1b0].copy_from_slice(&0xe7u64.to_le_bytes());
-        assert!(validate_compressed_bktr_layout_after_verified_patch(&invalid, 0xa000).is_err());
-        invalid = authenticated.clone();
-        invalid[0x1d0] = 1;
-        assert!(validate_compressed_bktr_layout_after_verified_patch(&invalid, 0xa000).is_err());
-        invalid = authenticated.clone();
-        invalid[0x194] = 1;
-        assert!(validate_compressed_bktr_layout_after_verified_patch(&invalid, 0xa000).is_err());
-        invalid = authenticated;
-        invalid[5] = 2;
-        assert!(validate_compressed_bktr_layout_after_verified_patch(&invalid, 0xa000).is_err());
+        let mut bad = authenticated.clone();
+        bad[0x1a8..0x1b0].copy_from_slice(&0xffffu64.to_le_bytes());
+        assert!(validate_compressed_bktr_layout_after_verified_patch(&bad, 0xa000).is_err());
+        bad = authenticated.clone();
+        bad[0x1d0] = 1;
+        assert!(validate_compressed_bktr_layout_after_verified_patch(&bad, 0xa000).is_err());
+        bad = authenticated.clone();
+        bad[0x194] = 1;
+        assert!(validate_compressed_bktr_layout_after_verified_patch(&bad, 0xa000).is_err());
+        bad = authenticated.clone();
+        bad[5] = 2;
+        assert!(validate_compressed_bktr_layout_after_verified_patch(&bad, 0xa000).is_err());
+        // A normal type-0 input remains readable through the legacy path.
         assert!(validate_compressed_bktr_layout(&plain, 0xa000).is_ok());
         Ok(())
     }
@@ -736,6 +1060,24 @@ mod tests {
         bytes[0x6038] = 3;
         bytes[0x603c..0x6040].copy_from_slice(&5i32.to_le_bytes());
         (fs, bytes)
+    }
+
+    #[test]
+    fn stage361_aligned_padding_does_not_expand_compression_index() -> Result<()> {
+        let (mut fs, raw) = synthetic();
+        // The physical extent in the old fixture is 0xa000; the aligned
+        // extent is 0xc000. Only the declared index is read, never padding.
+        fs[0xc8..0xe8].fill(0x45);
+        let mut padded = raw.clone();
+        padded.resize(0xc000, 0);
+        let mut reader = CompressedBktrReader::open(Cursor::new(padded), &fs, 0xc000)?;
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual)?;
+        assert_eq!(actual, b"helloABCD");
+        assert!(validate_compressed_bktr_layout(&fs, 0xc200).is_err());
+        fs[0xc8..0xe8].fill(0);
+        assert!(validate_compressed_bktr_layout(&fs, 0xc000).is_err());
+        Ok(())
     }
 
     #[test]
@@ -813,6 +1155,161 @@ mod tests {
     }
 
     #[test]
+    fn stage51_nonzero_alignment_padding_does_not_change_lz4_mapping() -> Result<()> {
+        let (fs_header, mut data) = synthetic();
+        // The second BucketTree entry begins at 0x6028. Its type is at
+        // +0x10; the three following bytes are alignment padding and may
+        // contain arbitrary values in legitimate images.
+        data[0x6039..0x603c].copy_from_slice(&[0x10, 0xa5, 0x7e]);
+        let mut reader =
+            CompressedBktrReader::open(std::io::Cursor::new(data.clone()), &fs_header, 0xa000)?;
+        let mut decoded = [0u8; 9];
+        reader.read_exact(&mut decoded)?;
+        assert_eq!(&decoded, b"helloABCD");
+        // A signed negative physical offset remains rejected even when
+        // nonzero alignment padding is allowed.
+        data[0x6030..0x6038].copy_from_slice(&(-1i64).to_le_bytes());
+        assert!(
+            CompressedBktrReader::open(std::io::Cursor::new(data), &fs_header, 0xa000).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires independent synthetic Stage235 Python LZ4 reference"]
+    fn stage235_independent_multileaf_compressed_reference() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let root = std::env::current_dir()?.join("_qa/stage235_compressed_reference");
+        let header = std::fs::read(root.join("header.bin"))?;
+        let raw: Arc<[u8]> = Arc::from(std::fs::read(root.join("storage.bin"))?);
+        let expected: Arc<[u8]> = Arc::from(std::fs::read(root.join("decoded.bin"))?);
+        assert_eq!(
+            hex::encode(Sha256::digest(&header)),
+            "23af1f8e1a90abf84bb1683fd76fd6a5dffdcd9175f807c610e4fe99f6d46e90"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&raw)),
+            "61929b0bc869b154e1be183a7bf83e381389f59be18fde98acf8b02015149de0"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&expected)),
+            "a49177a4bdaf1ae0c8b8b465e622a69f7242a8c54fcc8dce344d079e721e8008"
+        );
+        let physical = raw.len() as u64;
+        let start = Instant::now();
+        let mut reader = CompressedBktrReader::open(Cursor::new(raw.clone()), &header, physical)?;
+        let index = reader.shared_index();
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded)?;
+        assert_eq!(&decoded[..], &expected[..]);
+        let serial = start.elapsed();
+        let start = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut threads = Vec::new();
+            for worker in 0..4 {
+                let index = index.clone();
+                let raw = raw.clone();
+                let expected = expected.clone();
+                threads.push(scope.spawn(move || -> Result<()> {
+                    let mut reader =
+                        CompressedBktrReader::open_shared(Cursor::new(raw), &index, physical)?;
+                    let from = expected.len() * worker / 4;
+                    let to = expected.len() * (worker + 1) / 4;
+                    reader.seek(SeekFrom::Start(from as u64))?;
+                    let mut bytes = vec![0; to - from];
+                    reader.read_exact(&mut bytes)?;
+                    assert_eq!(&bytes, &expected[from..to]);
+                    for i in 0..100usize {
+                        let from = (i * 7919 + worker * 167) % (expected.len() - 4096);
+                        reader.seek(SeekFrom::Start(from as u64))?;
+                        let mut sample = [0u8; 4096];
+                        reader.read_exact(&mut sample)?;
+                        assert_eq!(&sample[..], &expected[from..from + sample.len()]);
+                    }
+                    Ok(())
+                }));
+            }
+            for worker in threads {
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Synthetic reader worker panicked"))??;
+            }
+            Ok(())
+        })?;
+        assert!(CompressedBktrReader::open_shared(Cursor::new(raw), &index, physical - 1).is_err());
+        eprintln!(
+            "STAGE235_REFERENCE bytes={} mappings=900 leaves=2 serial_us={} four_workers_plus_400_random_reads_us={}",
+            expected.len(),
+            serial.as_micros(),
+            start.elapsed().as_micros()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage212_compressed_cursor_reuses_seeks_and_recovers_after_io_error() -> Result<()> {
+        struct Counting {
+            inner: Cursor<Vec<u8>>,
+            seeks: usize,
+            fail: bool,
+        }
+        impl Read for Counting {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.fail) {
+                    return Err(io::Error::other("injected physical read error"));
+                }
+                self.inner.read(output)
+            }
+        }
+        impl Seek for Counting {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.seeks += 1;
+                self.inner.seek(pos)
+            }
+        }
+        let (fs, bytes) = synthetic();
+        let mut reader = CompressedBktrReader::open(
+            Counting {
+                inner: Cursor::new(bytes),
+                seeks: 0,
+                fail: false,
+            },
+            &fs,
+            0xa000,
+        )?;
+        let start = reader.source.seeks;
+        let mut one = [0u8; 1];
+        for expected in b"hel" {
+            reader.read_exact(&mut one)?;
+            assert_eq!(one[0], *expected);
+        }
+        assert_eq!(reader.source.seeks, start + 1);
+        reader.source.fail = true;
+        assert!(reader.read_exact(&mut one).is_err());
+        assert_eq!(reader.source_next, None);
+        assert_eq!(reader.position, 3);
+        reader.read_exact(&mut one)?;
+        assert_eq!(&one, b"l");
+        assert_eq!(reader.source.seeks, start + 2);
+        let mut tail = [0; 5];
+        reader.read_exact(&mut tail)?;
+        assert_eq!(&tail, b"oABCD");
+        let after = reader.source.seeks;
+        reader.seek(SeekFrom::Start(6))?;
+        reader.read_exact(&mut one)?;
+        assert_eq!(&one, b"B");
+        assert_eq!(
+            reader.source.seeks, after,
+            "cached LZ4 read should not seek"
+        );
+        reader.seek(SeekFrom::Start(0))?;
+        let mut full = [0; 9];
+        reader.read_exact(&mut full)?;
+        assert_eq!(&full, b"helloABCD");
+        Ok(())
+    }
+
+    #[test]
     fn compressed_romfs_mixes_plain_and_raw_lz4() -> Result<()> {
         let (fs, data) = synthetic();
         let mut reader = CompressedBktrReader::open(Cursor::new(data), &fs, 0xa000)?;
@@ -832,7 +1329,7 @@ mod tests {
     fn shared_compressed_bktr_index_preserves_plain_lz4_and_random_access() -> Result<()> {
         let (fs, data) = synthetic();
         let original = CompressedBktrReader::open(Cursor::new(data.clone()), &fs, 0xa000)?;
-        let index = original.shared_index(0xa000);
+        let index = original.shared_index();
         let mut worker =
             CompressedBktrReader::open_shared(Cursor::new(data.clone()), &index, 0xa000)?;
         assert!(Arc::ptr_eq(&index.entries, &worker.entries));
@@ -874,7 +1371,7 @@ mod tests {
         }
         let (fs, data) = synthetic();
         let primary = CompressedBktrReader::open(Cursor::new(data), &fs, 0xa000)?;
-        let index = primary.shared_index(0xa000);
+        let index = primary.shared_index();
         let worker = CompressedBktrReader::open_shared(NoRead, &index, 0xa000)?;
         assert!(Arc::ptr_eq(&worker.entries, &index.entries));
         Ok(())

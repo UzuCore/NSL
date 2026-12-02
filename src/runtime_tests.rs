@@ -7240,7 +7240,9 @@ fn stage160_real_local_group_single_publication_and_recovery() -> anyhow::Result
             .collect::<Vec<_>>();
         assert!(
             jobs.iter().all(|j| j.verifying.is_none()),
-            "group used a sequential worker"
+            "group used a sequential worker: status={} logs={:?}",
+            app.status,
+            app.log_receiver.try_iter().collect::<Vec<_>>()
         );
         if jobs.iter().all(|j| matches!(j.status, Status::Merged(_))) {
             let Status::Merged(path) = &jobs[0].status else {

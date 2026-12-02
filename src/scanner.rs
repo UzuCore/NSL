@@ -398,40 +398,85 @@ fn is_cnmt_candidate_size(size: u64) -> bool {
     (1024..=64 * 1024 * 1024).contains(&size)
 }
 
+type NativeMetadata = (Vec<Content>, Option<(String, String, String)>);
+
 /// A single package index and a single validated key cache serve both
 /// metadata paths. Each worker still opens its own file handle: sharing a
 /// seek cursor across the parallel NACP/CNMT readers would corrupt offsets.
-fn native_nsp_metadata(
-    path: &Path,
-    needs_names: bool,
-) -> (Vec<Content>, Option<(String, String, String)>) {
+fn native_nsp_metadata(path: &Path, needs_names: bool) -> Result<NativeMetadata> {
     let Some(entries) = pfs_ncas(path) else {
-        return (Vec::new(), None);
+        return Ok((core_scan_contents(path, false)?.unwrap_or_default(), None));
     };
     let Some(keys) = prod_keys().and_then(|p| crate::native_nca::cached_keys(&p)) else {
-        return (Vec::new(), None);
+        return Ok((core_scan_contents(path, false)?.unwrap_or_default(), None));
     };
-    if needs_names {
+    let (contents, names) = if needs_names {
         rayon::join(
             || native_nsp_contents(path, &entries, &keys),
             || native_nsp_names(path, &entries, &keys),
         )
     } else {
         (native_nsp_contents(path, &entries, &keys), None)
-    }
+    };
+    Ok((contents?, names))
 }
 
 /// Native NSP/NSZ title metadata, with bounded NCZ decoding. No NCA is
 /// extracted to disk and no external process is started.
+fn core_scan_contents(path: &Path, card: bool) -> Result<Option<Vec<Content>>> {
+    use nsrp_core::ops::cnmt::ContentMetaType;
+    let Some(keys) = prod_keys().and_then(|p| crate::native_nca::cached_core_keys(&p)) else {
+        return Ok(None);
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let metadata = match nsrp_core::ops::cnmt::scan_native_cnmts(path, &keys, &cancel) {
+        Ok(metadata) => metadata,
+        Err(error) if nsrp_core::ops::cnmt::metadata_integrity_failed(&error) => return Err(error),
+        // Unsupported metadata still has the existing read-only native
+        // compatibility path. Authenticated corruption is never downgraded.
+        Err(_) => return Ok(None),
+    };
+    let contents: Vec<_> = metadata
+        .into_iter()
+        .filter_map(|meta| {
+            let kind = match meta.meta_type {
+                ContentMetaType::Base => "base",
+                ContentMetaType::Update => "update",
+                ContentMetaType::Dlc | ContentMetaType::Other(0x84) => "dlc",
+                ContentMetaType::Other(0x83) => "delta",
+                ContentMetaType::Other(_) => return None,
+            };
+            Some(Content {
+                title_id: Some(meta.title_id),
+                version: i64::from(meta.version),
+                content_type: kind.into(),
+                source: if card {
+                    "header_native_card"
+                } else {
+                    "header_native"
+                }
+                .into(),
+            })
+        })
+        .collect();
+    Ok((!contents.is_empty()).then_some(contents))
+}
+
 fn native_nsp_contents(
     path: &Path,
     entries: &[PfsNca],
     keys: &crate::native_nca::Keys,
-) -> Vec<Content> {
+) -> Result<Vec<Content>> {
     #[cfg(test)]
     let _perf = scan_profile::NSP_CONTENTS.start();
+    if let Some(contents) = core_scan_contents(path, false)? {
+        #[cfg(test)]
+        scan_profile::NATIVE_CNMT_OK
+            .fetch_add(contents.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        return Ok(contents);
+    }
     let Ok(mut input) = File::open(path) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut result: Vec<Content> = Vec::new();
     for entry in entries.iter().filter(|e| {
@@ -463,7 +508,7 @@ fn native_nsp_contents(
             scan_profile::NATIVE_CNMT_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    result
+    Ok(result)
 }
 
 fn native_nsp_names(
@@ -563,7 +608,9 @@ pub fn scan_file_hashed(path: &Path, filename: &str, hash: String) -> Result<Sca
     {
         #[cfg(test)]
         let _xci_perf = scan_profile::XCI.start();
+        let verified = core_scan_contents(path, true)?;
         let (contents, names) = crate::xci::scan(path);
+        let contents = verified.unwrap_or(contents);
         return finish_scan(path, filename, hash, contents, names);
     }
     let mut contents = container_contents(&mut file, path);
@@ -581,7 +628,7 @@ pub fn scan_file_hashed(path: &Path, filename: &str, hash: String) -> Result<Sca
     let mut names = (nacp_ko, nacp_en, nacp_ja);
     let needs_names = names.0.is_empty() && names.1.is_empty() && names.2.is_empty();
     if nsp {
-        let (deep, extracted_names) = native_nsp_metadata(path, needs_names);
+        let (deep, extracted_names) = native_nsp_metadata(path, needs_names)?;
         if !deep.is_empty() {
             contents = deep;
         }
@@ -715,7 +762,7 @@ mod tests {
             "shared-index.nsp",
         );
         let before = NATIVE_INDEX_READS.with(std::cell::Cell::get);
-        let (contents, names) = native_nsp_metadata(&path, true);
+        let (contents, names) = native_nsp_metadata(&path, true).unwrap();
         assert!(contents.is_empty());
         assert!(names.is_none());
         assert_eq!(

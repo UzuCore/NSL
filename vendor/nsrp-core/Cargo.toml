@@ -2,9 +2,12 @@
 name = "nsrp-core"
 version = "1.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 description = "MIT-licensed NSRP native package engine, vendored for NSL"
 license = "MIT"
+
+[features]
+legacy-xci-builder = []
 
 [dependencies]
 anyhow = "1"
@@ -14,10 +17,14 @@ cipher = "0.5.2"
 ctr = "0.10.1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
+getrandom = "0.4"
+sevenz-rust2 = { version = "=0.25.0", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd", "util"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 num_cpus = "1"
 rayon = "1"
 sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3"
 walkdir = "2"
 xts-mode = "0.6"
@@ -25,4 +32,7 @@ zstd = { version = "0.13", features = ["zstdmt"] }
 zip = { version = "8.3", default-features = false, features = ["aes-crypto", "deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32", "Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows = { version = "0.61", features = ["Win32", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Memory", "Win32_System_Threading", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_SystemServices"] }
+
+[dev-dependencies]
+sevenz-rust2 = { version = "=0.25.0", default-features = false, features = ["compress"] }

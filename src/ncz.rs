@@ -13,9 +13,12 @@ use aes::{
 use anyhow::{Context, Result};
 use std::{
     cell::RefCell,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom},
     rc::Rc,
 };
+
+#[cfg(test)]
+use std::io::Write;
 
 const HEADER: u64 = 0x4000;
 const IO_CHUNK: usize = 256 * 1024;
@@ -354,6 +357,7 @@ fn reencrpyt_ctr(data: &mut [u8], offset: u64, key: &[u8; 16], counter: &[u8; 16
 
 /// Surface out-of-space errors explicitly. A caller using NamedTempFile can
 /// then discard its incomplete output instead of publishing a broken NCA.
+#[cfg(test)]
 fn write_output<W: Write>(target: &mut W, bytes: &[u8]) -> Result<()> {
     target.write_all(bytes).map_err(|error| {
         if error.kind() == io::ErrorKind::StorageFull {
@@ -364,6 +368,7 @@ fn write_output<W: Write>(target: &mut W, bytes: &[u8]) -> Result<()> {
     })
 }
 
+#[cfg(test)]
 pub fn decompress<R: Read + Seek, W: Write>(
     source: &mut R,
     start: u64,

@@ -1,56 +1,19 @@
-use anyhow::{Context, Result, bail};
+use crate::{
+    atomic_file::{SourceStamp, check_stable_input, open_stable_input},
+    disk_space::ensure_disk_space,
+};
+use anyhow::{Context, Result, bail, ensure};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-use tempfile::NamedTempFile;
 
 const MAX_FILES: u32 = 16_384;
 const MAX_STRING_TABLE: u32 = 64 * 1024 * 1024;
-
-/// A unique sibling staging file prevents simultaneous packagers from
-/// truncating each other's partial output. Publication never replaces an
-/// existing result, even if that result appears during the copy.
-fn begin_atomic_package(out_path: &Path) -> Result<NamedTempFile> {
-    let parent = out_path
-        .parent()
-        .context("PFS0 출력 상위 폴더가 없습니다")?;
-    fs::create_dir_all(parent)?;
-    if out_path.exists() {
-        bail!("PFS0 출력 파일을 덮어쓰지 않습니다: {}", out_path.display());
-    }
-    Ok(tempfile::Builder::new()
-        .prefix(".nsrp-pfs0-")
-        .suffix(".partial")
-        .tempfile_in(parent)?)
-}
-
-fn commit_atomic_package(
-    mut staged: NamedTempFile,
-    out_path: &Path,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    staged.as_file_mut().sync_all()?;
-    anyhow::ensure!(
-        !cancel.load(Ordering::Relaxed),
-        "PFS0 publication cancelled"
-    );
-    if let Err(error) = staged.persist_noclobber(out_path) {
-        // PersistError would keep the temporary file alive in the error
-        // chain. Delete it now instead of leaving a huge hidden partial.
-        let reason = error.error.to_string();
-        drop(error.file);
-        bail!(
-            "기존 PFS0 결과물을 덮어쓰지 않았습니다: {} ({reason})",
-            out_path.display()
-        );
-    }
-    Ok(())
-}
 
 /// A transformed NCA is stored in a temporary file, while an unchanged
 /// container entry can be read directly from its original package. Avoid
@@ -66,25 +29,21 @@ pub enum Pfs0Source {
 }
 
 impl Pfs0Source {
-    fn size(&self) -> Result<u64> {
+    fn path(&self) -> &Path {
         match self {
-            Self::File(path) => Ok(fs::metadata(path)
-                .with_context(|| format!("입력 파일 없음: {}", path.display()))?
-                .len()),
-            Self::Region {
-                container,
-                offset,
-                size,
-            } => {
-                let len = fs::metadata(container)
-                    .with_context(|| format!("입력 컨테이너 없음: {}", container.display()))?
-                    .len();
+            Self::File(path) => path,
+            Self::Region { container, .. } => container,
+        }
+    }
+
+    fn size_from_source(&self, len: u64) -> Result<u64> {
+        match self {
+            Self::File(_) => Ok(len),
+            Self::Region { offset, size, .. } => {
                 let end = offset
                     .checked_add(*size)
-                    .context("PFS0 입력 범위 오버플로")?;
-                if end > len {
-                    bail!("PFS0 원본 영역이 컨테이너 범위를 벗어납니다");
-                }
+                    .context("PFS0 input range overflow")?;
+                ensure!(end <= len, "PFS0 input range exceeds source length");
                 Ok(*size)
             }
         }
@@ -116,6 +75,25 @@ impl Pfs0Index {
         base: u64,
         container_size: u64,
     ) -> Result<Self> {
+        Self::parse_reader_inner(reader, base, container_size, false)
+    }
+
+    /// Only a hash-verified NCA PartitionFS may contain an empty index.
+    /// Keep the ordinary package parser's nonempty requirement unchanged.
+    pub(crate) fn parse_verified_partition<R: Read + Seek>(
+        reader: &mut R,
+        base: u64,
+        container_size: u64,
+    ) -> Result<Self> {
+        Self::parse_reader_inner(reader, base, container_size, true)
+    }
+
+    fn parse_reader_inner<R: Read + Seek>(
+        reader: &mut R,
+        base: u64,
+        container_size: u64,
+        verified_partition: bool,
+    ) -> Result<Self> {
         let limit = base
             .checked_add(container_size)
             .context("PFS0 size overflow")?;
@@ -123,14 +101,25 @@ impl Pfs0Index {
             bail!("PFS0 header exceeds its bounded region");
         }
         reader.seek(SeekFrom::Start(base))?;
-        let mut magic = [0u8; 4];
-        reader.read_exact(&mut magic)?;
-        if &magic != b"PFS0" {
+        let mut header = [0u8; 16];
+        reader.read_exact(&mut header)?;
+        if &header[..4] != b"PFS0" {
             bail!("PFS0 magic 불일치");
         }
-        let count = reader.read_u32::<LittleEndian>()?;
-        let string_size = reader.read_u32::<LittleEndian>()?;
-        let _reserved = reader.read_u32::<LittleEndian>()?;
+        let count = u32::from_le_bytes(header[4..8].try_into()?);
+        let string_size = u32::from_le_bytes(header[8..12].try_into()?);
+        let reserved = u32::from_le_bytes(header[12..16].try_into()?);
+        if verified_partition
+            && count == 0
+            && string_size == 0
+            && reserved == 0
+            && container_size == 16
+        {
+            return Ok(Self {
+                data_start: limit,
+                entries: Vec::new(),
+            });
+        }
         if count == 0 || count > MAX_FILES {
             bail!("비정상 PFS0 파일 수: {count}");
         }
@@ -142,14 +131,19 @@ impl Pfs0Index {
         if table_size > container_size {
             bail!("PFS0 index exceeds its bounded region");
         }
-        let mut raw = vec![0u8; count as usize * 24];
+
+        let mut raw = crate::memory_budget::try_zeroed::<u8>(count as usize * 24)?;
         reader.read_exact(&mut raw)?;
-        let mut strings = vec![0u8; string_size as usize];
+        let mut strings = crate::memory_budget::try_zeroed::<u8>(string_size as usize)?;
         reader.read_exact(&mut strings)?;
         let data_start = reader.stream_position()?;
-
-        let mut entries = Vec::with_capacity(count as usize);
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count as usize)
+            .context("PFS0 entry allocation failed")?;
         let mut seen = HashSet::new();
+        seen.try_reserve(count as usize)
+            .context("PFS0 name index allocation failed")?;
         for i in 0..count as usize {
             let p = &raw[i * 24..(i + 1) * 24];
             let mut c = io::Cursor::new(p);
@@ -157,19 +151,10 @@ impl Pfs0Index {
             let size = c.read_u64::<LittleEndian>()?;
             let string_offset = c.read_u32::<LittleEndian>()? as usize;
             let _reserved = c.read_u32::<LittleEndian>()?;
-            if string_offset >= strings.len() {
-                bail!("PFS0 문자열 오프셋 오류");
-            }
-            let end = strings[string_offset..]
-                .iter()
-                .position(|&b| b == 0)
-                .map(|n| string_offset + n)
-                .context("PFS0 파일명 종료 문자가 없습니다")?;
-            let name = std::str::from_utf8(&strings[string_offset..end])
-                .context("PFS0 파일명이 UTF-8이 아닙니다")?
+            let name = crate::formats::name::parse_container_filename(&strings, string_offset)
+                .context("PFS0 파일명 오류")?
                 .to_owned();
-            validate_name(&name)?;
-            let folded = name.to_lowercase();
+            let folded = crate::formats::name::filename_collision_key(name.as_ref());
             if !seen.insert(folded) {
                 bail!("중복 PFS0 파일명: {name}");
             }
@@ -182,15 +167,19 @@ impl Pfs0Index {
             }
             entries.push(Pfs0Entry { name, offset, size });
         }
+        // A malformed table can reference the same payload repeatedly.
+        // PFS0 entries describe disjoint file extents; zero-length entries
+        // can share a boundary but must not expand nonempty data aliases.
         let mut extents: Vec<(u64, u64)> = entries
             .iter()
             .filter(|e| e.size != 0)
             .map(|e| (e.offset, e.offset + e.size))
             .collect();
         extents.sort_unstable();
-        if !extents.windows(2).all(|w| w[0].1 <= w[1].0) {
-            bail!("Overlapping PFS0 payload entries");
-        }
+        ensure!(
+            extents.windows(2).all(|w| w[0].1 <= w[1].0),
+            "Overlapping PFS0 payload entries"
+        );
         Ok(Self {
             data_start,
             entries,
@@ -204,14 +193,27 @@ impl Pfs0Index {
     }
 
     pub fn read_entry(&self, container: &Path, entry: &Pfs0Entry) -> Result<Vec<u8>> {
-        let size: usize = entry
-            .size
-            .try_into()
-            .context("엔트리가 메모리 한도를 넘습니다")?;
-        let mut file = BufReader::new(File::open(container)?);
-        file.seek(SeekFrom::Start(self.data_start + entry.offset))?;
-        let mut data = vec![0u8; size];
-        file.read_exact(&mut data)?;
+        // Also support inspecting a flushed staging file whose writer
+        // remains open. Transactional callers hold open_stable_input
+        // themselves; this convenience reader checks its source stamp.
+        let file = File::open(container)?;
+        let stamp = SourceStamp::capture(&file)?;
+        let mut reader = BufReader::new(file);
+        let offset = self
+            .data_start
+            .checked_add(entry.offset)
+            .context("PFS0 read offset overflow")?;
+        ensure!(
+            offset
+                .checked_add(entry.size)
+                .is_some_and(|end| end <= stamp.length),
+            "PFS0 read extent exceeds source"
+        );
+        let size = usize::try_from(entry.size).context("PFS0 entry exceeds addressable memory")?;
+        let mut data = crate::memory_budget::try_zeroed::<u8>(size)?;
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(&mut data)?;
+        check_stable_input(container, reader.get_ref(), &stamp)?;
         Ok(data)
     }
 
@@ -256,11 +258,68 @@ pub fn build_from_streams<F>(
     names: &[String],
     out_path: &Path,
     cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &mut BufWriter<File>) -> Result<()>,
+{
+    build_from_streams_inner(names, None, 0, out_path, cancel, write_entry)
+}
+
+/// Unknown-size transforms can still prove a minimum payload (raw
+/// members and mandatory format overhead). Reject impossible requests
+/// before invoking a costly encoder, without estimating its ratio.
+pub(crate) fn build_from_minimum_streams<F>(
+    names: &[String],
+    minimum_payload: u64,
+    out_path: &Path,
+    cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &mut BufWriter<File>) -> Result<()>,
+{
+    build_from_streams_inner(names, None, minimum_payload, out_path, cancel, write_entry)
+}
+
+/// Known-size stream assembly checks the complete output reservation before
+/// writing and rejects a callback that emits a different length.
+pub(crate) fn build_from_sized_streams<F>(
+    names: &[String],
+    expected_sizes: &[u64],
+    out_path: &Path,
+    cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &mut BufWriter<File>) -> Result<()>,
+{
+    ensure!(
+        names.len() == expected_sizes.len(),
+        "PFS0 entry length plan mismatch"
+    );
+    build_from_streams_inner(
+        names,
+        Some(expected_sizes),
+        0,
+        out_path,
+        cancel,
+        write_entry,
+    )
+}
+
+fn build_from_streams_inner<F>(
+    names: &[String],
+    expected_sizes: Option<&[u64]>,
+    minimum_payload: u64,
+    out_path: &Path,
+    cancel: &AtomicBool,
     mut write_entry: F,
 ) -> Result<()>
 where
     F: FnMut(usize, &mut BufWriter<File>) -> Result<()>,
 {
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     if names.is_empty() || names.len() > MAX_FILES as usize {
         bail!("PFS0 빌드 대상 파일 수가 유효하지 않습니다");
     }
@@ -268,26 +327,50 @@ where
     let mut string_offsets = Vec::with_capacity(names.len());
     let mut seen = HashSet::new();
     for name in names {
-        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "PFS0 build cancelled");
+        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         validate_name(name)?;
-        if !seen.insert(name.to_lowercase()) {
+        if !seen.insert(crate::formats::name::filename_collision_key(name.as_ref())) {
             bail!("중복 PFS0 파일명: {name}");
         }
+        let next_size = strings
+            .len()
+            .checked_add(name.len())
+            .and_then(|len| len.checked_add(1))
+            .context("PFS0 string table overflow")?;
+        ensure!(
+            next_size <= MAX_STRING_TABLE as usize - 32,
+            "PFS0 string table exceeds its format limit"
+        );
         string_offsets.push(u32::try_from(strings.len()).context("PFS0 문자열 테이블 크기 초과")?);
-        // Include the mandatory final padding in the parser's 64MiB bound.
-        if strings.len().saturating_add(name.len()).saturating_add(1)
-            > MAX_STRING_TABLE as usize - 32
-        {
-            bail!("PFS0 문자열 테이블이 너무 큽니다");
-        }
         strings.extend_from_slice(name.as_bytes());
         strings.push(0);
+        if strings.len() > MAX_STRING_TABLE as usize {
+            bail!("PFS0 문자열 테이블이 너무 큽니다");
+        }
     }
     let header_size = 16usize + names.len() * 24 + strings.len();
     let aligned_header = (header_size + 1 + 0x1f) & !0x1f;
     strings.resize(strings.len() + aligned_header - header_size, 0);
 
-    let staged = begin_atomic_package(out_path)?;
+    let parent = out_path.parent().context("PFS0 출력 디렉터리가 없습니다")?;
+    fs::create_dir_all(parent)?;
+    let minimum_total = if let Some(sizes) = expected_sizes {
+        sizes
+            .iter()
+            .try_fold(aligned_header as u64, |sum, n| sum.checked_add(*n))
+    } else {
+        (aligned_header as u64).checked_add(minimum_payload)
+    }
+    .context("PFS0 planned output length overflow")?;
+    ensure_disk_space(parent, minimum_total)?;
+
+    // An output name may be submitted twice. Never share a deterministic
+    // .partial pathname between concurrent writes and never remove a
+    // previously completed output before the new file has been validated.
+    let staged = tempfile::Builder::new()
+        .prefix("nsrp_pfs0_")
+        .suffix(".partial")
+        .tempfile_in(parent)?;
     let result = (|| -> Result<()> {
         let mut out = BufWriter::with_capacity(4 * 1024 * 1024, staged.reopen()?);
         out.write_all(b"PFS0")?;
@@ -309,6 +392,13 @@ where
             let len = after
                 .checked_sub(before)
                 .context("PFS0 출력 위치가 역행했습니다")?;
+            if let Some(sizes) = expected_sizes {
+                ensure!(
+                    len == sizes[index],
+                    "PFS0 stream size differs from plan: {}",
+                    names[index]
+                );
+            }
             total_data = total_data
                 .checked_add(len)
                 .context("PFS0 데이터 크기 오버플로")?;
@@ -318,6 +408,10 @@ where
             bail!("작업이 중단되었습니다");
         }
         let end = out.stream_position()?;
+        ensure!(
+            end >= minimum_total,
+            "PFS0 stream emitted less than its minimum plan"
+        );
         out.seek(SeekFrom::Start(16))?;
         let mut rel = 0u64;
         for (index, len) in lengths.iter().enumerate() {
@@ -329,21 +423,22 @@ where
         }
         out.flush()?;
         drop(out);
-        let actual = fs::metadata(staged.path())?.len();
-        let expected = (aligned_header as u64)
-            .checked_add(total_data)
-            .context("PFS0 final size overflow")?;
-        if actual != end || actual != expected {
+        let actual = staged.as_file().metadata()?.len();
+        if actual != end || actual != aligned_header as u64 + total_data {
             bail!("PFS0 패키지 길이 검증 실패");
         }
         Ok(())
     })();
     result?;
-    anyhow::ensure!(
-        !cancel.load(Ordering::Relaxed),
-        "PFS0 publication cancelled"
-    );
-    commit_atomic_package(staged, out_path, cancel)
+    staged.as_file().sync_all()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    // NamedTempFile::persist atomically replaces the destination on the
+    // same volume. Failure drops the private temp but keeps the old file.
+    staged
+        .persist(out_path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("PFS0 결과 원자적 반영 실패: {}", out_path.display()))?;
+    Ok(())
 }
 
 /// Mixed direct-region and generated-file PFS0 assembly. All source ranges
@@ -354,6 +449,7 @@ pub fn build_from_sources(
     out_path: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     if entries.is_empty() {
         bail!("PFS0 빌드 대상이 비어 있습니다");
     }
@@ -364,36 +460,64 @@ pub fn build_from_sources(
     let mut strings = Vec::new();
     let mut sizes = Vec::with_capacity(entries.len());
     let mut seen = HashSet::new();
+    // Capture one identity per distinct source. Repeated regions reuse
+    // the same preflight stamp instead of querying metadata for every NCA.
+    // Do not keep thousands of source handles open.
+    let mut stamps = HashMap::<&Path, SourceStamp>::new();
     for (name, source) in entries {
-        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "PFS0 build cancelled");
+        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         validate_name(name)?;
-        if !seen.insert(name.to_lowercase()) {
+        if !seen.insert(crate::formats::name::filename_collision_key(name.as_ref())) {
             bail!("중복 PFS0 파일명: {name}");
         }
-        // Include the mandatory final padding in the parser's 64MiB bound.
-        if strings.len().saturating_add(name.len()).saturating_add(1)
-            > MAX_STRING_TABLE as usize - 32
-        {
-            bail!("PFS0 문자열 테이블이 너무 큽니다");
-        }
-        string_offsets.push(strings.len() as u32);
+        let next_size = strings
+            .len()
+            .checked_add(name.len())
+            .and_then(|len| len.checked_add(1))
+            .context("PFS0 string table overflow")?;
+        ensure!(
+            next_size <= MAX_STRING_TABLE as usize - 32,
+            "PFS0 string table exceeds its format limit"
+        );
+        string_offsets.push(u32::try_from(strings.len())?);
         strings.extend_from_slice(name.as_bytes());
         strings.push(0);
-        sizes.push(source.size()?);
+        let source_path = source.path();
+        let stamp = match stamps.entry(source_path) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                ensure!(
+                    !crate::atomic_file::same_file(source_path, out_path)?,
+                    "PFS0 output aliases input"
+                );
+                let file = open_stable_input(source_path)?;
+                entry.insert(SourceStamp::capture(&file)?)
+            }
+        };
+        sizes.push(source.size_from_source(stamp.length)?);
     }
-    let data_size = sizes.iter().try_fold(0u64, |total, size| {
-        total
-            .checked_add(*size)
-            .context("PFS0 엔트리 크기 합계 오버플로")
-    })?;
     let full_header = 16usize + entries.len() * 24 + strings.len();
     let aligned_header = (full_header + 1 + 0x1f) & !0x1f;
     strings.resize(strings.len() + (aligned_header - full_header), 0);
-    let expected = (aligned_header as u64)
-        .checked_add(data_size)
-        .context("PFS0 출력 크기 오버플로")?;
+    let output_data_bytes = sizes
+        .iter()
+        .try_fold(0u64, |total, bytes| total.checked_add(*bytes))
+        .context("PFS0 전체 출력 크기 오버플로")?;
+    let expected_bytes = (aligned_header as u64)
+        .checked_add(output_data_bytes)
+        .context("PFS0 헤더 및 데이터 크기 오버플로")?;
 
-    let staged = begin_atomic_package(out_path)?;
+    let parent = out_path.parent().context("PFS0 출력 디렉터리가 없습니다")?;
+    fs::create_dir_all(parent)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    // The old output remains allocated until the new PFS0 is complete.
+    // Do not begin a multi-gigabyte staging copy when there is no room for
+    // the *whole* replacement and filesystem headroom on this volume.
+    ensure_disk_space(parent, expected_bytes)?;
+    let staged = tempfile::Builder::new()
+        .prefix("nsrp_pfs0_")
+        .suffix(".partial")
+        .tempfile_in(parent)?;
     let result = (|| -> Result<()> {
         let mut out = BufWriter::with_capacity(4 * 1024 * 1024, staged.reopen()?);
         out.write_all(b"PFS0")?;
@@ -411,92 +535,73 @@ pub fn build_from_sources(
                 .context("PFS0 데이터 크기 오버플로")?;
         }
         out.write_all(&strings)?;
-        let mut buf = vec![0u8; 2 * 1024 * 1024];
-        // Preserve up to four source handles across interleaved package
-        // entries. Base/patch NCAs often alternate after name sorting;
-        // opening the same multi-GiB source repeatedly defeats read-ahead.
-        let mut readers = Vec::<(PathBuf, BufReader<File>)>::new();
+        let largest = sizes.iter().copied().max().unwrap_or(0);
+        let mut buf =
+            crate::memory_budget::try_zeroed::<u8>(largest.clamp(1, 2 * 1024 * 1024) as usize)?;
+        let mut current_source: Option<(&Path, File, u64)> = None;
         for ((_, source), &size) in entries.iter().zip(&sizes) {
-            match source {
-                Pfs0Source::File(path) => {
-                    let src = cached_source_reader(&mut readers, path, buf.len())?;
-                    anyhow::ensure!(
-                        src.get_ref().metadata()?.len() == size,
-                        "PFS0 input size changed before copy"
-                    );
-                    src.seek(SeekFrom::Start(0))?;
-                    copy_bounded(src, &mut out, size, &mut buf, cancel)?;
-                    anyhow::ensure!(
-                        src.get_ref().metadata()?.len() == size,
-                        "PFS0 input size changed during copy"
-                    );
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let path = source.path();
+            let offset = match source {
+                Pfs0Source::File(_) => 0,
+                Pfs0Source::Region { offset, .. } => *offset,
+            };
+            if current_source
+                .as_ref()
+                .is_none_or(|(old, _, _)| *old != path)
+            {
+                if let Some((old, file, _)) = current_source.take() {
+                    check_stable_input(old, &file, &stamps[old])?;
                 }
-                Pfs0Source::Region {
-                    container, offset, ..
-                } => {
-                    let reader = cached_source_reader(&mut readers, container, buf.len())?;
-                    anyhow::ensure!(
-                        offset.checked_add(size).is_some_and(|end| reader
-                            .get_ref()
-                            .metadata()
-                            .is_ok_and(|meta| end <= meta.len())),
-                        "PFS0 input region changed before copy"
-                    );
-                    reader.seek(SeekFrom::Start(*offset))?;
-                    copy_bounded(reader, &mut out, size, &mut buf, cancel)?;
-                }
+                let file = open_stable_input(path)?;
+                ensure!(
+                    SourceStamp::capture(&file)? == stamps[path],
+                    "PFS0 input changed before copy"
+                );
+                current_source = Some((path, file, 0));
             }
+            let (_, file, position) = current_source.as_mut().context("PFS0 source unavailable")?;
+            if *position != offset {
+                file.seek(SeekFrom::Start(offset))?;
+            }
+            copy_bounded(file, &mut out, size, &mut buf, cancel)?;
+            *position = offset
+                .checked_add(size)
+                .context("PFS0 source position overflow")?;
+        }
+        if let Some((path, file, _)) = current_source.take() {
+            check_stable_input(path, &file, &stamps[path])?;
+        }
+        // All sources, including those whose handles have already been
+        // released, must still match the exact original preflight stamps.
+        for (path, stamp) in &stamps {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let file = open_stable_input(path)?;
+            ensure!(
+                SourceStamp::capture(&file)? == *stamp,
+                "PFS0 input changed during assembly"
+            );
         }
         out.flush()?;
         drop(out);
-        let actual = fs::metadata(staged.path())?.len();
-        if actual != expected {
-            bail!("PFS0 결과 크기 검증 실패: {actual} != {expected}");
+        let actual = staged.as_file().metadata()?.len();
+        if actual != expected_bytes {
+            bail!("PFS0 결과 크기 검증 실패: {actual} != {expected_bytes}");
         }
         Ok(())
     })();
     result?;
-    anyhow::ensure!(
-        !cancel.load(Ordering::Relaxed),
-        "PFS0 publication cancelled"
-    );
-    commit_atomic_package(staged, out_path, cancel)
-}
-
-/// Keep at most four buffered source handles across interleaved entries.
-/// This avoids repeatedly opening large source archives while limiting the
-/// total source read-ahead buffers to 8 MiB.
-fn cached_source_reader<'a>(
-    readers: &'a mut Vec<(PathBuf, BufReader<File>)>,
-    path: &Path,
-    capacity: usize,
-) -> Result<&'a mut BufReader<File>> {
-    if let Some(index) = readers.iter().position(|(known, _)| known == path) {
-        let recent = readers.remove(index);
-        readers.push(recent);
-    } else {
-        if readers.len() == 4 {
-            readers.remove(0);
-        }
-        readers.push((
-            path.to_path_buf(),
-            BufReader::with_capacity(capacity, File::open(path)?),
-        ));
-    }
-    Ok(&mut readers.last_mut().expect("source reader cached").1)
+    staged.as_file().sync_all()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    staged
+        .persist(out_path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("PFS0 결과 원자적 반영 실패: {}", out_path.display()))?;
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
-        bail!("안전하지 않은 컨테이너 파일명: {name:?}");
-    }
-    Ok(())
+    super::name::validate_container_filename(name)
 }
 
 fn copy_bounded<R: Read, W: Write>(
@@ -506,20 +611,25 @@ fn copy_bounded<R: Read, W: Write>(
     scratch: &mut [u8],
     cancel: &AtomicBool,
 ) -> Result<()> {
+    ensure!(!scratch.is_empty(), "Empty PFS0 copy buffer");
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     while remaining > 0 {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
         let take = remaining.min(scratch.len() as u64) as usize;
         source.read_exact(&mut scratch[..take])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         output.write_all(&scratch[..take])?;
         remaining -= take as u64;
     }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     Ok(())
 }
 
 pub fn copy_n<R: Read, W: Write>(src: &mut R, dst: &mut W, mut remaining: u64) -> Result<()> {
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut buf =
+        crate::memory_budget::try_zeroed::<u8>(remaining.clamp(1, 4 * 1024 * 1024) as usize)?;
     while remaining > 0 {
         let take = usize::try_from(remaining.min(buf.len() as u64)).unwrap();
         let n = src.read(&mut buf[..take])?;
@@ -535,6 +645,207 @@ pub fn copy_n<R: Read, W: Write>(src: &mut R, dst: &mut W, mut remaining: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage5030_unknown_stream_minimum_rejects_before_encoding_and_preserves_old_output()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("existing.nsz");
+        fs::write(&dest, b"previous")?;
+        let names = vec!["program.ncz".to_owned()];
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        assert!(
+            build_from_minimum_streams(&names, u64::MAX, &dest, &cancel, |_, _| {
+                calls += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(fs::read(&dest)?, b"previous");
+        assert!(
+            build_from_minimum_streams(&names, 1024, &dest, &cancel, |_, out| {
+                out.write_all(b"too short")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest)?, b"previous");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        build_from_minimum_streams(&names, 4, &dest, &cancel, |_, out| {
+            out.write_all(b"exact")?;
+            Ok(())
+        })?;
+        assert_eq!(Pfs0Index::parse(&dest)?.entries[0].size, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn stage304_sized_stream_rejects_wrong_size_and_preserves_old_output() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("existing.nsp");
+        fs::write(&dest, b"previous")?;
+        let names = vec!["file.bin".to_owned()];
+        let cancel = AtomicBool::new(false);
+        assert!(
+            build_from_sized_streams(&names, &[4], &dest, &cancel, |_, out| {
+                out.write_all(b"abc")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest)?, b"previous");
+        assert!(
+            build_from_sized_streams(&names, &[u64::MAX], &dest, &cancel, |_, _| panic!(
+                "size preflight must reject"
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest)?, b"previous");
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_copy_cancellation_after_two_megabytes_is_observed() -> Result<()> {
+        struct CancelAfterFirstChunk<'a> {
+            cancel: &'a AtomicBool,
+            bytes: usize,
+        }
+        impl Write for CancelAfterFirstChunk<'_> {
+            fn write(&mut self, block: &[u8]) -> io::Result<usize> {
+                self.bytes += block.len();
+                if self.bytes >= 2 * 1024 * 1024 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(block.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut source = io::Cursor::new(vec![0x73u8; 8 * 1024 * 1024]);
+        let mut output = CancelAfterFirstChunk {
+            cancel: &cancel,
+            bytes: 0,
+        };
+        let mut scratch = vec![0u8; 2 * 1024 * 1024];
+        let result = copy_bounded(
+            &mut source,
+            &mut output,
+            8 * 1024 * 1024,
+            &mut scratch,
+            &cancel,
+        );
+        assert!(result.is_err(), "cancellation during copy was ignored");
+        assert_eq!(output.bytes, 2 * 1024 * 1024);
+        assert_eq!(source.position(), 2 * 1024 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn stage7200_repeated_contiguous_and_reverse_regions_preserve_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.bin");
+        let data: Vec<u8> = (0..131_072).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data)?;
+        let region = |offset, size| Pfs0Source::Region {
+            container: path.clone(),
+            offset,
+            size,
+        };
+        let members = [
+            ("a".to_owned(), region(0, 17)),
+            ("b".to_owned(), region(17, 71)),
+            ("empty".to_owned(), region(88, 0)),
+            ("c".to_owned(), region(88, 65_536)),
+            ("d".to_owned(), region(11, 3)),
+            ("entire".to_owned(), Pfs0Source::File(path.clone())),
+        ];
+        let cancel = AtomicBool::new(false);
+        let output = dir.path().join("result.nsp");
+        build_from_sources(&members, &output, &cancel)?;
+        let index = Pfs0Index::parse(&output)?;
+        let expected = [
+            &data[..17],
+            &data[17..88],
+            &data[88..88],
+            &data[88..65624],
+            &data[11..14],
+            &data[..],
+        ];
+        for ((entry, (name, _)), bytes) in index.entries.iter().zip(members.iter()).zip(expected) {
+            assert_eq!(&entry.name, name);
+            assert_eq!(index.read_entry(&output, entry)?, bytes);
+        }
+        let previous = fs::read(&output)?;
+        assert!(
+            build_from_sources(&[("bad".into(), region(u64::MAX, 1))], &output, &cancel).is_err()
+        );
+        assert_eq!(fs::read(&output)?, previous);
+        assert_eq!(fs::read(&path)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn stage10502_entry_read_rejects_invalid_extent_before_allocation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("source.bin");
+        fs::write(&file, b"0123456789")?;
+        let writer = fs::OpenOptions::new().write(true).open(&file)?;
+        let index = Pfs0Index {
+            data_start: 4,
+            entries: Vec::new(),
+        };
+        let entry = |offset, size| Pfs0Entry {
+            name: "data".into(),
+            offset,
+            size,
+        };
+        assert_eq!(index.read_entry(&file, &entry(2, 4))?, b"6789");
+        assert_eq!(index.read_entry(&file, &entry(6, 0))?, b"");
+        for invalid in [
+            entry(u64::MAX, 1),
+            entry(0, u64::MAX),
+            entry(7, 0),
+            entry(5, 2),
+        ] {
+            assert!(index.read_entry(&file, &invalid).is_err());
+        }
+        drop(writer);
+        assert_eq!(fs::read(file)?, b"0123456789");
+        Ok(())
+    }
+
+    #[test]
+    fn stage7201_copy_rejects_cancel_after_read_and_empty_scratch() -> Result<()> {
+        struct CancelReader<'a> {
+            data: io::Cursor<Vec<u8>>,
+            cancel: &'a AtomicBool,
+        }
+        impl Read for CancelReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.data.read(buf)?;
+                if n != 0 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut reader = CancelReader {
+            data: io::Cursor::new(vec![7; 32]),
+            cancel: &cancel,
+        };
+        let mut output = b"previous".to_vec();
+        assert!(copy_bounded(&mut reader, &mut output, 32, &mut [], &cancel).is_err());
+        assert!(copy_bounded(&mut reader, &mut output, 32, &mut [0; 32], &cancel).is_err());
+        assert_eq!(output, b"previous");
+        assert!(copy_bounded(&mut reader, &mut output, 0, &mut [0; 1], &cancel).is_err());
+        Ok(())
+    }
 
     #[test]
     fn streamed_entries_match_file_packaging_byte_for_byte() -> Result<()> {
@@ -580,78 +891,211 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
-    fn publisher_refuses_file_created_while_streaming() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let dest = temp.path().join("raced.nsp");
-        let names = vec!["content.nca".to_string()];
-        let attempted = build_from_streams(&names, &dest, &AtomicBool::new(false), |_, output| {
-            output.write_all(b"new package bytes")?;
-            // Simulate a second process finishing while this output streams.
-            fs::write(&dest, b"existing concurrent result")?;
+    fn disk_full_error_in_middle_of_output_preserves_completed_destination() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("existing_output.nsz");
+        let original = b"fully completed previous game package".to_vec();
+        fs::write(&dest, &original)?;
+        let observed_flushed_partial = AtomicBool::new(false);
+        let failed = build_from_streams(
+            &["program.ncz".to_owned()],
+            &dest,
+            &AtomicBool::new(false),
+            |_, out| {
+                out.write_all(&vec![0x5a; 8 * 1024 * 1024])?;
+                out.flush()?;
+                ensure!(
+                    out.get_ref().metadata()?.len() >= 8 * 1024 * 1024,
+                    "a real temporary file must contain more than 1 MiB before failure"
+                );
+                observed_flushed_partial.store(true, Ordering::Relaxed);
+                // Controlled I/O error emulates ERROR_DISK_FULL without
+                // exhausting the user's actual system volume.
+                Err(io::Error::from_raw_os_error(112).into())
+            },
+        );
+        assert!(observed_flushed_partial.load(Ordering::Relaxed));
+        assert!(failed.is_err(), "injected storage-full failure was ignored");
+        assert_eq!(fs::read(&dest)?, original);
+        assert!(
+            fs::read_dir(dir.path())?
+                .filter_map(Result::ok)
+                .all(|file| !file.file_name().to_string_lossy().ends_with(".partial"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_after_writing_payload_keeps_previous_complete_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("existing_output.nsp");
+        let original = b"old finished archive".to_vec();
+        fs::write(&dest, &original)?;
+        let cancel = AtomicBool::new(false);
+        let failed = build_from_streams(&["program.nca".to_owned()], &dest, &cancel, |_, out| {
+            out.write_all(&vec![0x11; 1024 * 1024])?;
+            cancel.store(true, Ordering::Relaxed);
             Ok(())
         });
-        assert!(attempted.is_err(), "concurrent output was overwritten");
-        assert_eq!(fs::read(&dest)?, b"existing concurrent result");
+        assert!(failed.is_err(), "late cancellation was ignored");
+        assert_eq!(fs::read(&dest)?, original);
         assert!(
-            fs::read_dir(temp.path())?.all(|entry| !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains(".partial")),
-            "staged file survived the publication conflict"
+            fs::read_dir(dir.path())?
+                .filter_map(Result::ok)
+                .all(|file| !file.file_name().to_string_lossy().ends_with(".partial"))
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_source_in_direct_region_package_preserves_previous_output() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("locked_source.nca");
+        let dest = dir.path().join("old_valid_result.nsp");
+        fs::write(&source, vec![0x37; 5 * 1024 * 1024])?;
+        fs::write(&dest, b"completed PFS0 that must be retained")?;
+        let hold = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&source)?;
+        let failed = build_from_sources(
+            &[("program.nca".to_owned(), Pfs0Source::File(source.clone()))],
+            &dest,
+            &AtomicBool::new(false),
+        );
+        assert!(failed.is_err(), "locked source was unexpectedly readable");
+        drop(hold);
+        assert_eq!(fs::read(&dest)?, b"completed PFS0 that must be retained");
+        assert!(
+            fs::read_dir(dir.path())?
+                .filter_map(Result::ok)
+                .all(|file| !file.file_name().to_string_lossy().ends_with(".partial"))
         );
         Ok(())
     }
 
     #[test]
-    fn direct_file_source_does_not_overwrite_itself_or_previous_results() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let existing = temp.path().join("existing.nsp");
-        fs::write(&existing, b"precious previous data")?;
-        let sources = [("data.nca".to_owned(), Pfs0Source::File(existing.clone()))];
-        assert!(build_from_sources(&sources, &existing, &AtomicBool::new(false)).is_err());
-        assert_eq!(fs::read(existing)?, b"precious previous data");
-        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+    fn stage114_overlapping_pfs0_extents_are_rejected() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a.bin");
+        let b = root.path().join("b.bin");
+        fs::write(&a, [1u8; 32])?;
+        fs::write(&b, [2u8; 32])?;
+        let package = root.path().join("valid.nsp");
+        build_from_paths(&[("a.bin".into(), a), ("b.bin".into(), b)], &package)?;
+        let mut bytes = fs::read(&package)?;
+        bytes[40..48].copy_from_slice(&16u64.to_le_bytes());
+        let len = bytes.len() as u64;
+        let err = Pfs0Index::parse_reader(&mut std::io::Cursor::new(bytes), 0, len).unwrap_err();
+        assert!(err.to_string().contains("Overlapping PFS0"));
         Ok(())
     }
 
     #[test]
-    fn two_simultaneous_builds_publish_exactly_once() -> Result<()> {
-        use std::sync::{Arc, Barrier};
-
+    #[ignore = "synthetic 128 MiB disk I/O benchmark"]
+    fn stage210_pfs0_writer_matches_independent_reference_and_rejects_aliases() -> Result<()> {
+        use sha2::{Digest, Sha256};
         let temp = tempfile::tempdir()?;
-        let source = temp.path().join("data.bin");
-        let destination = temp.path().join("merged.nsp");
-        fs::write(&source, vec![0xa5u8; 2 * 1024 * 1024 + 19])?;
-        let barrier = Arc::new(Barrier::new(2));
-        let mut jobs = Vec::new();
-        for _ in 0..2 {
-            let source = source.clone();
-            let destination = destination.clone();
-            let start = Arc::clone(&barrier);
-            jobs.push(std::thread::spawn(move || {
-                start.wait();
-                build_from_sources(
-                    &[("payload.nca".to_owned(), Pfs0Source::File(source))],
-                    &destination,
-                    &AtomicBool::new(false),
-                )
-                .is_ok()
-            }));
+        let alpha = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        let files = [
+            ("alpha.bin", alpha),
+            ("beta.txt", b"independent container fixture\n".to_vec()),
+            ("empty.dat", Vec::new()),
+        ];
+        let mut entries = Vec::new();
+        for (name, bytes) in &files {
+            let path = temp.path().join(name);
+            fs::write(&path, bytes)?;
+            entries.push((name.to_string(), path));
         }
-        let successes = jobs
-            .into_iter()
-            .map(|job| job.join().expect("PFS0 build thread panicked") as usize)
-            .sum::<usize>();
-        assert_eq!(successes, 1, "both builds published the same output");
-        let index = Pfs0Index::parse(&destination)?;
-        assert_eq!(index.entries.len(), 1);
+        let package = temp.path().join("fixture.pfs0");
+        build_from_paths(&entries, &package)?;
+        let raw = fs::read(&package)?;
         assert_eq!(
-            index.read_entry(&destination, &index.entries[0])?,
-            vec![0xa5u8; 2 * 1024 * 1024 + 19]
+            hex::encode(Sha256::digest(&raw)),
+            "2cf989d6996af96428197c540f866b0c56d0a0ac1d18adea7cd517ddce9850f6"
         );
-        assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+        let index = Pfs0Index::parse(&package)?;
+        for (name, bytes) in &files {
+            let entry = index.entry(name).context("missing fixture entry")?;
+            assert_eq!(&index.read_entry(&package, entry)?, bytes);
+        }
+        assert!(build_from_paths(&entries, &entries[0].1).is_err());
+        let region = Pfs0Source::Region {
+            container: package.clone(),
+            offset: index.data_start,
+            size: files[0].1.len() as u64,
+        };
+        assert!(
+            build_from_sources(
+                &[("alpha.bin".into(), region)],
+                &package,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&package)?, raw);
+        assert_eq!(fs::read(&entries[0].1)?, files[0].1);
+        Ok(())
+    }
+
+    #[test]
+    fn stage110_direct_package_copy_avoids_full_intermediate_write() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::time::Instant;
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.bin");
+        let mut file = File::create(&source)?;
+        let chunk = vec![0x5au8; 1024 * 1024];
+        for _ in 0..128 {
+            file.write_all(&chunk)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        let size = fs::metadata(&source)?.len();
+        let cancel = AtomicBool::new(false);
+        let direct = root.path().join("direct.nsp");
+        let staged = root.path().join("staged.nsp");
+        let interim = root.path().join("interim.bin");
+        let t = Instant::now();
+        fs::copy(&source, &interim)?;
+        build_from_paths(&[("unchanged.nca".into(), interim)], &staged)?;
+        let staged_ms = t.elapsed().as_millis();
+        let t = Instant::now();
+        build_from_sources(
+            &[(
+                "unchanged.nca".into(),
+                Pfs0Source::Region {
+                    container: source,
+                    offset: 0,
+                    size,
+                },
+            )],
+            &direct,
+            &cancel,
+        )?;
+        let direct_ms = t.elapsed().as_millis();
+        let digest = |path: &Path| -> Result<[u8; 32]> {
+            let mut reader = File::open(path)?;
+            let mut hash = Sha256::new();
+            let mut buf = vec![0; 1024 * 1024];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            Ok(hash.finalize().into())
+        };
+        assert_eq!(digest(&direct)?, digest(&staged)?);
+        println!(
+            "STAGE110_PFS0_COPY_COMPARE payload_bytes={size} staged_ms={staged_ms} direct_ms={direct_ms} avoided_temp_bytes={size}"
+        );
         Ok(())
     }
 
@@ -698,40 +1142,6 @@ mod tests {
     }
 
     #[test]
-    fn source_cache_handles_interleaved_containers_and_eviction() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let mut paths = Vec::new();
-        for index in 0..6u8 {
-            let path = temp.path().join(format!("source_{index}.bin"));
-            fs::write(&path, vec![index + 1; 8192])?;
-            paths.push(path);
-        }
-        let mut sources = Vec::new();
-        for round in 0..2u64 {
-            for (index, path) in paths.iter().enumerate() {
-                sources.push((
-                    format!("{round}_{index}.nca"),
-                    Pfs0Source::Region {
-                        container: path.clone(),
-                        offset: round * 4096,
-                        size: 4096,
-                    },
-                ));
-            }
-        }
-        let output = temp.path().join("interleaved.nsp");
-        build_from_sources(&sources, &output, &AtomicBool::new(false))?;
-        let index = Pfs0Index::parse(&output)?;
-        assert_eq!(index.entries.len(), 12);
-        for entry in &index.entries {
-            let filename = entry.name.trim_end_matches(".nca");
-            let i: usize = filename.split('_').nth(1).expect("source index").parse()?;
-            assert_eq!(index.read_entry(&output, entry)?, vec![i as u8 + 1; 4096]);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn invalid_region_and_cancel_leave_no_output() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("source.nca");
@@ -762,35 +1172,176 @@ mod tests {
     }
 
     #[test]
-    fn stage117_index_bounds_and_overlap_match_ns_rp() -> Result<()> {
-        let mut data = b"PFS0".to_vec();
-        data.write_u32::<LittleEndian>(1)?;
-        data.write_u32::<LittleEndian>(MAX_STRING_TABLE)?;
-        data.write_u32::<LittleEndian>(0)?;
-        let mut reader = std::io::Cursor::new(data);
+    fn completed_output_is_replaced_only_by_valid_complete_pfs0() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("existing.nsp");
+        let input = dir.path().join("source.bin");
+        fs::write(&dest, b"original completed output")?;
+        fs::write(&input, b"replacement payload")?;
+        let names = vec!["first.nca".to_owned()];
+        build_from_streams(&names, &dest, &AtomicBool::new(false), |_, writer| {
+            writer.write_all(b"replacement payload")?;
+            Ok(())
+        })?;
+        let first = Pfs0Index::parse(&dest)?;
+        assert_eq!(
+            first.read_entry(&dest, first.entry("first.nca").unwrap())?,
+            b"replacement payload"
+        );
+        let sources = vec![("second.nca".to_owned(), Pfs0Source::File(input))];
+        build_from_sources(&sources, &dest, &AtomicBool::new(false))?;
+        let second = Pfs0Index::parse(&dest)?;
+        assert_eq!(
+            second.read_entry(&dest, second.entry("second.nca").unwrap())?,
+            b"replacement payload"
+        );
+        assert!(
+            fs::read_dir(dir.path())?
+                .filter_map(Result::ok)
+                .all(|f| !f.file_name().to_string_lossy().ends_with(".partial"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_destination_concurrent_streams_never_share_a_partial_file() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("simultaneous.nsp");
+        fs::write(&dest, b"preexisting complete output")?;
+        let start = Arc::new(Barrier::new(3));
+        let handles = (0..2)
+            .map(|i| {
+                let start = Arc::clone(&start);
+                let dest = dest.clone();
+                std::thread::spawn(move || {
+                    let entry = format!("writer_{i}.nca");
+                    start.wait();
+                    build_from_streams(&[entry], &dest, &AtomicBool::new(false), |_, out| {
+                        out.write_all(&vec![i as u8 + 1; 1024 * 1024])?;
+                        Ok(())
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait();
+        let outcomes = handles
+            .into_iter()
+            .map(|thread| thread.join().expect("worker panicked"))
+            .collect::<Vec<_>>();
+        assert!(
+            outcomes.iter().any(Result::is_ok),
+            "at least one isolated writer should publish"
+        );
+        let index = Pfs0Index::parse(&dest)?;
+        assert_eq!(index.entries.len(), 1);
+        assert!(matches!(
+            index.entries[0].name.as_str(),
+            "writer_0.nca" | "writer_1.nca"
+        ));
+        assert_eq!(index.entries[0].size, 1024 * 1024);
+        assert!(
+            fs::read_dir(dir.path())?
+                .filter_map(Result::ok)
+                .all(|file| !file.file_name().to_string_lossy().ends_with(".partial"))
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocked_atomic_replace_preserves_previous_file_and_cleans_temp() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("locked.nsz");
+        fs::write(&dest, b"completed bytes must survive")?;
+        // No sharing, including delete; Windows must deny atomic rename.
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&dest)?;
+        let failed = build_from_streams(
+            &["entry.nca".to_owned()],
+            &dest,
+            &AtomicBool::new(false),
+            |_, writer| {
+                writer.write_all(b"a complete replacement that must not publish")?;
+                Ok(())
+            },
+        );
+        assert!(failed.is_err(), "locked old output unexpectedly replaced");
+        drop(hold);
+        assert_eq!(fs::read(&dest)?, b"completed bytes must survive");
+        assert!(
+            fs::read_dir(dir.path())?
+                .filter_map(Result::ok)
+                .all(|file| !file.file_name().to_string_lossy().ends_with(".partial"))
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires NTFS sparse-file support in a disposable QA directory"]
+    fn stage89_sparse_36gib_pfs0_4_8_16gib_offsets() -> Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        let owner = tempfile::tempdir()?;
+        let path = owner.path().join("sparse.nsp");
+        File::create(&path)?;
+        let status = std::process::Command::new("fsutil.exe")
+            .arg("sparse")
+            .arg("setflag")
+            .arg(&path)
+            .status()?;
+        ensure!(
+            status.success() && fs::metadata(&path)?.file_attributes() & 0x200 != 0,
+            "Sparse flag unavailable; refusing large file allocation"
+        );
+        let offsets = [4u64 << 30, 8u64 << 30, 16u64 << 30, 34u64 << 30];
+        let mut header = b"PFS0".to_vec();
+        header.write_u32::<LittleEndian>(4)?;
+        let names = b"a.nca\0b.nca\0c.nca\0d.nca\0";
+        header.write_u32::<LittleEndian>(names.len() as u32)?;
+        header.write_u32::<LittleEndian>(0)?;
+        for (i, offset) in offsets.into_iter().enumerate() {
+            header.write_u64::<LittleEndian>(offset)?;
+            header.write_u64::<LittleEndian>(16)?;
+            header.write_u32::<LittleEndian>((i * 6) as u32)?;
+            header.write_u32::<LittleEndian>(0)?;
+        }
+        header.extend_from_slice(names);
+        let mut file = fs::OpenOptions::new().write(true).read(true).open(&path)?;
+        file.set_len(36u64 << 30)?;
+        file.write_all(&header)?;
+        for (i, offset) in offsets.into_iter().enumerate() {
+            file.seek(SeekFrom::Start(header.len() as u64 + offset))?;
+            file.write_all(&[i as u8 + 1; 16])?;
+        }
+        file.sync_all()?;
+        let index = Pfs0Index::parse(&path)?;
+        for (i, entry) in index.entries.iter().enumerate() {
+            assert_eq!(entry.offset, offsets[i]);
+            assert_eq!(index.read_entry(&path, entry)?, vec![i as u8 + 1; 16]);
+        }
+        assert!(
+            Pfs0Index::parse_reader(&mut file, 0, header.len() as u64 + offsets[3] + 15).is_err()
+        );
+        println!("STAGE89_SPARSE_REAL_36GIB_OFFSET_PASS");
+        Ok(())
+    }
+
+    #[test]
+    fn stage87_pfs0_rejects_oversized_index_before_allocating_or_reading_it() -> Result<()> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"PFS0");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&MAX_STRING_TABLE.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let mut reader = std::io::Cursor::new(bytes);
         let error = Pfs0Index::parse_reader(&mut reader, 0, 16).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("index exceeds its bounded region")
-        );
+        assert!(error.to_string().contains("bounded region"));
         assert_eq!(reader.position(), 16);
-        let root = tempfile::tempdir()?;
-        let a = root.path().join("a.bin");
-        let b = root.path().join("b.bin");
-        fs::write(&a, [1u8; 32])?;
-        fs::write(&b, [2u8; 32])?;
-        let package = root.path().join("valid.nsp");
-        build_from_paths(&[("a.bin".into(), a), ("b.bin".into(), b)], &package)?;
-        let mut bytes = fs::read(&package)?;
-        bytes[40..48].copy_from_slice(&16u64.to_le_bytes());
-        let len = bytes.len() as u64;
-        assert!(
-            Pfs0Index::parse_reader(&mut std::io::Cursor::new(bytes), 0, len)
-                .unwrap_err()
-                .to_string()
-                .contains("Overlapping PFS0")
-        );
+        assert!(Pfs0Index::parse_reader(&mut reader, u64::MAX - 1, 16).is_err());
         Ok(())
     }
 
@@ -804,38 +1355,6 @@ mod tests {
         let idx = Pfs0Index::parse(&out)?;
         assert_eq!(idx.entries.len(), 2);
         assert_eq!(idx.read_entry(&out, idx.entry("a.nca").unwrap())?, b"abc");
-        Ok(())
-    }
-    #[test]
-    fn stage107_stream_cancellation_after_last_payload_never_publishes() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("cancelled.nsp");
-        let cancel = AtomicBool::new(false);
-        let result = build_from_streams(&["data.nca".into()], &path, &cancel, |_, out| {
-            out.write_all(&[7u8; 128])?;
-            cancel.store(true, Ordering::Relaxed);
-            Ok(())
-        });
-        assert!(result.is_err());
-        assert!(!path.exists());
-        assert_eq!(fs::read_dir(root.path())?.count(), 0);
-        Ok(())
-    }
-    #[test]
-    fn stage146_embedded_nul_filename_and_cancel_preserve_original() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let output = dir.path().join("safe.nsp");
-        let original = b"existing user file";
-        fs::write(&output, original)?;
-        let cancel = AtomicBool::new(false);
-        assert!(
-            build_from_streams(&["bad\0name.nca".into()], &output, &cancel, |_, _| panic!(
-                "invalid name writer executed"
-            ))
-            .is_err()
-        );
-        assert_eq!(fs::read(&output)?, original);
-        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 }

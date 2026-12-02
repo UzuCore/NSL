@@ -1,16 +1,18 @@
-# NSRP native file processing engine — embedded MIT source
+# NSRP native file processing engine (vendored MIT source)
 
-Original project: `D:\NSW.dev\NSRP\rust_port/src`, https://github.com/sinjunyoung/RomForge.
-License: [MIT](LICENSE.txt), copyright (c) 2026 sinjunyoung.
+Upstream: https://github.com/UzuCore/NSRP, official main commit
+`6c63524f6028b5bdaa49fca981049712c7ecb733` (Stage 11000, release r72).
+Copyright (c) 2026 sinjunyoung; see [MIT](LICENSE.txt).
 
-This is a vendored **build-time source dependency** included so an NSL binary
-does not need an installed NSRP program. File processing modules under
-`src/ops/` and `src/formats/` and `src/{crypto,keys,process}.rs` were copied
-from NSRP's local rust_port reference. `src/lib.rs`, `src/workspace.rs` and
-`Cargo.toml` were adapted to omit the NSRP Slint GUI and all external helper
-tool/resource extraction. The original source remains untouched.
+The native `formats`, `ops`, `crypto`, `keys`, `atomic_file`, `disk_space`,
+`integrity`, `memory_budget`, and `process` source is synchronized from that
+commit, including the reviewed gamecard data presets. The NSL crate excludes
+NSRP's UI, executable, application configuration and runtime asset extraction.
+The workspace remains private to NSL. The historical `process` module is compiled only for tests. Production NSL calls the native-only metadata, selected merge, and keyed restore APIs without helper paths. No console helper executable is embedded.
 
-Some methods in this engine still contain optional external hactool/hacbuild
-fallback. NSL calls should not silently require external tools: paths are
-provided explicitly and unsupported work must fail closed while preserving
-all original files. Output must be staged, verified and published separately.
+NSL-specific adapters retain the selected merge callback (for the existing
+format-preserving gamecard wrapper), expose the upstream NCZ preflight and
+provide a read-only batched CNMT scan with cached keys. Existing NSL merge
+journal, final verification and compressed-member reuse remain in the app.
+The optional reference-tool comparisons in upstream ignored tests are not
+production execution paths. Native 7z support uses sevenz-rust2 (Apache-2.0).

@@ -45,7 +45,12 @@ pub fn cleanup_workspaces(work_root: &Path, min_age: Duration) -> usize {
 
 /// NSZ/XCZ -> NSP/XCI entirely in Rust, without invoking external binaries.
 /// The source stays read-only. A complete output is published atomically.
+#[cfg(test)]
 pub fn decompress(src: &Path, work_root: &Path) -> Result<PathBuf> {
+    decompress_with_keys(src, work_root, None)
+}
+
+pub fn decompress_with_keys(src: &Path, work_root: &Path, keys: Option<&Path>) -> Result<PathBuf> {
     let kind = src
         .extension()
         .and_then(|s| s.to_str())
@@ -73,18 +78,47 @@ pub fn decompress(src: &Path, work_root: &Path) -> Result<PathBuf> {
         .context("압축 파일 이름을 찾을 수 없습니다")?
         .to_string_lossy();
     let destination = workspace.join(format!("{name}.{extension}"));
-    // The private staging file is automatically deleted on conversion error.
-    // Drop it before removing the *empty* workspace, so corrupt inputs and
-    // disk errors do not accumulate abandoned NSL_Workspace_* directories.
+    // NSRP's current native writers publish an atomically staged, verified
+    // package. Keep NSL's private output workspace and do not launch helpers.
     let result = (|| -> Result<PathBuf> {
-        let mut staging = tempfile::NamedTempFile::new_in(&workspace)?;
-        if kind == "nsz" {
-            crate::native_package::unpack_nsz(src, staging.as_file_mut())?;
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        if let Some(keys) = keys {
+            if kind == "nsz" {
+                nsrp_core::ops::compress::decompress_nsz_with_keys(
+                    src,
+                    &destination,
+                    keys,
+                    &cancel,
+                    &mut |_| {},
+                    &mut |_| {},
+                )?;
+            } else {
+                nsrp_core::ops::xcz::decompress_xcz_with_keys(
+                    src,
+                    &destination,
+                    keys,
+                    &cancel,
+                    &mut |_| {},
+                    &mut |_| {},
+                )?;
+            }
+        } else if kind == "nsz" {
+            nsrp_core::ops::compress::decompress_nsz(
+                src,
+                &destination,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            )?;
         } else {
-            crate::native_package::unpack_xcz(src, staging.as_file_mut())?;
+            nsrp_core::ops::xcz::decompress_xcz(
+                src,
+                &destination,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            )?;
         }
-        staging.as_file_mut().sync_all()?;
-        staging.persist(&destination).map_err(|error| error.error)?;
         Ok(destination)
     })();
     if result.is_err() {
@@ -100,6 +134,40 @@ mod tests {
     use super::*;
 
     use std::io::Write;
+
+    #[test]
+    fn native_nsz_roundtrip_preserves_source_and_member_bytes() -> anyhow::Result<()> {
+        use nsrp_core::formats::{
+            ncz::{self, NczSection, ENC_NONE, NCZ_HEADER_SIZE},
+            pfs0::{build_from_paths, Pfs0Index},
+        };
+        let dir = tempfile::tempdir()?;
+        let header = vec![0x53; NCZ_HEADER_SIZE];
+        let body = vec![0x17; 32 * 1024];
+        let packed = ncz::build_streaming(
+            &header,
+            &body,
+            &[NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: body.len() as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+            3,
+        )?;
+        let member = dir.path().join("member.ncz");
+        std::fs::write(&member, packed)?;
+        let source = dir.path().join("original.nsz");
+        build_from_paths(&[("member.ncz".into(), member)], &source)?;
+        let before = std::fs::read(&source)?;
+        let restored = decompress(&source, &dir.path().join("outputs"))?;
+        let index = Pfs0Index::parse(&restored)?;
+        let entry = index.entry("member.nca").context("Missing restored NCA")?;
+        assert_eq!(index.read_entry(&restored, entry)?, [header, body].concat());
+        assert_eq!(std::fs::read(&source)?, before);
+        Ok(())
+    }
 
     #[test]
     fn failed_nsz_rebuild_removes_empty_workspace_and_preserves_source() {

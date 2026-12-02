@@ -744,7 +744,7 @@ impl NslApp {
                     &worker_control,
                 )
             })()
-            .map_err(|error| error.to_string());
+            .map_err(|error| format!("{error:#}"));
             let _ = tx.send(result);
         });
     }

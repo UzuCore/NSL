@@ -91,6 +91,8 @@ pub(crate) struct UpdateBatchJob {
     pub(crate) expected_file_size: u64,
     pub(crate) original_size: u64,
     pub(crate) transfer_finished: bool,
+    /// Preserve publication lineage after explicitly dismissing the download.
+    pub(crate) download_dismissed: bool,
     pub(crate) recovering_since: Option<std::time::Instant>,
     pub(crate) status: UpdateBatchJobStatus,
     pub(crate) verifying: Option<mpsc::Receiver<Result<Option<PathBuf>, String>>>,

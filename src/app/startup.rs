@@ -179,6 +179,7 @@ impl NslApp {
             download_scroll_reset: false,
             torrent_polled_at: None,
             download_delete_confirm: None,
+            pending_download_removals: HashMap::new(),
             cache_info: None,
             shortcuts_open: false,
             about_open: false,
@@ -272,6 +273,8 @@ impl NslApp {
                     ));
                 app.update_batch = updates;
                 app.dlc_batch = dlcs;
+                app.reconcile_missing_batch_inputs();
+                app.restore_detached_download_history();
             }
             Err(error) => {
                 let _ = app.log_sender.send(format!(

@@ -9,6 +9,73 @@ use std::path::Path;
 // start one worker per completed torrent: process just one merge at a time.
 const MAX_PARALLEL_UPDATE_MERGES: usize = 1;
 
+/// Keep the native core's strict sharing policy. The handoff can finish a
+/// fraction of a second before rqbit drops its last storage Arc, so wait
+/// briefly on sharing violations only; never accept a writable ROM source.
+fn acquire_completed_input(
+    path: &Path,
+    control: &update_merge::MergeControl,
+) -> anyhow::Result<std::fs::File> {
+    for attempt in 0..8 {
+        control.ensure_running()?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(1);
+        }
+        match opts.open(path) {
+            Ok(file) => return Ok(file),
+            Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) && attempt < 7 => {
+                control.stage("다운로드 파일 잠금 해제 대기");
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(error) => return Err(error).context("다운로드 파일의 안전한 읽기 잠금을 확보하지 못했습니다. 파일을 사용하는 작업을 종료한 후 재시도하세요"),
+        }
+    }
+    unreachable!()
+}
+
+/// An absent file in an accessible, validated download root is different
+/// from a network/permission error or a still-active sparse transfer.
+pub(crate) fn missing_local_download(base: &Path, job: &update_batch::UpdateBatchJob) -> bool {
+    let root = base.join("downloads");
+    let Ok(canonical_root) = root.canonicalize() else {
+        return false;
+    };
+    if !canonical_root.is_dir() || job.directory.parent() != Some(root.as_path()) {
+        return false;
+    }
+    let Ok(relative) = job.output.strip_prefix(&job.directory) else {
+        return false;
+    };
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    match job.directory.canonicalize() {
+        Ok(folder) if folder.parent() == Some(canonical_root.as_path()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    std::fs::symlink_metadata(&job.output)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn reset_download_row(row: &mut update_batch::UpdateBatchRow) {
+    row.job = None;
+    row.checked = false;
+    row.failure = if row.found.is_none() {
+        Some("다운로드 작업이 제거되었습니다. 다시 대조하여 다운로드할 수 있습니다".into())
+    } else {
+        None
+    };
+}
+
 /// Keep each merge bounded and avoid leaving a lone final DLC when all
 /// nine inputs are already ready. A larger queue is consumed incrementally.
 pub(crate) fn local_group_chunk_len(ready: usize) -> usize {
@@ -467,6 +534,7 @@ fn spawn_batch_merge(
                 expected_file_size > 0 && std::fs::metadata(&path)?.len() == expected_file_size,
                 "다운로드 파일 크기가 검증된 토렌트 목록과 일치하지 않습니다"
             );
+            let _stable = acquire_completed_input(&path, &control)?;
             if let Some(dlc_id) = &dlc_id {
                 update_batch::verify_downloaded_dlc(&base_dir, &path, &title_id, dlc_id, wanted)?;
             } else {
@@ -486,7 +554,7 @@ fn spawn_batch_merge(
             };
             Ok(Some(merged))
         })()
-        .map_err(|error| error.to_string());
+        .map_err(|error| format!("{error:#}"));
         let _ = sender.send(result);
     });
 }
@@ -606,6 +674,14 @@ impl NslApp {
                     && job.merge_control.is_none()
                     && job.expected_file_size > 0
                     && job.original_size > 0
+                    && !self
+                        .pending_download_removals
+                        .values()
+                        .any(|folder| folder == &job.directory)
+                    && self
+                        .torrent_engine
+                        .as_ref()
+                        .is_none_or(|engine| engine.prepare_merge(&job.directory) == Ok(true))
                 {
                     let identity = (row.title_id.to_ascii_uppercase(), row.original_path.clone());
                     if !self.local_merge_group_excluded.contains(&identity) {
@@ -718,6 +794,7 @@ impl NslApp {
                 let source_canonical = source.canonicalize()?;
                 let original_len = std::fs::metadata(&original)?.len();
                 let root = base_dir.join("downloads").canonicalize()?;
+                let mut stable_inputs = Vec::with_capacity(inputs.len());
                 for input in &inputs {
                     let folder = input.directory.canonicalize()?;
                     let canonical = input.patch.path.canonicalize()?;
@@ -732,6 +809,8 @@ impl NslApp {
                             && std::fs::metadata(&input.patch.path)?.len() == input.size,
                         "Invalid completed local group input"
                     );
+                    stable_inputs
+                        .push(acquire_completed_input(&input.patch.path, &worker_control)?);
                 }
                 let patches = inputs
                     .into_iter()
@@ -779,6 +858,166 @@ impl NslApp {
         self.try_start_local_merge_group();
         self.poll_missing_update_audit_active(ctx);
         self.with_dlc_batch(|app| app.poll_missing_update_audit_active(ctx));
+    }
+
+    /// Reject deletion of a source being consumed by a native worker; block
+    /// new workers until the asynchronous engine removal is acknowledged.
+    pub(crate) fn begin_batch_download_removal(&mut self, key: &str) -> Result<(), String> {
+        if self.pending_download_removals.contains_key(key) {
+            return Err("다운로드 삭제가 이미 진행 중입니다".into());
+        }
+        let folder = self
+            .torrent_progress
+            .iter()
+            .find(|(id, _)| id == key)
+            .and_then(|(_, progress)| progress.output_folder.clone());
+        let jobs = self
+            .update_batch
+            .iter()
+            .chain(self.dlc_batch.iter())
+            .flat_map(|batch| &batch.rows)
+            .filter_map(|row| row.job.as_ref());
+        let folder = folder.or_else(|| {
+            let mut matches = jobs
+                .clone()
+                .filter(|job| {
+                    job.key == key && !job.transfer_finished && job.recovering_since.is_none()
+                })
+                .map(|job| &job.directory);
+            let first = matches.next()?;
+            matches.all(|other| other == first).then(|| first.clone())
+        });
+        if let Some(folder) = folder {
+            if jobs.clone().any(|job| {
+                job.directory == folder && (job.merge_control.is_some() || job.verifying.is_some())
+            }) {
+                return Err(
+                    "이 다운로드는 병합 중입니다. 먼저 병합을 중단하거나 완료될 때까지 기다리세요"
+                        .into(),
+                );
+            }
+            self.pending_download_removals
+                .insert(key.to_owned(), folder);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_batch_download_removal(&mut self, key: &str, success: bool) {
+        let Some(folder) = self.pending_download_removals.remove(key) else {
+            return;
+        };
+        if !success {
+            return;
+        }
+        let mut removed = 0;
+        let mut dismissed = 0;
+        for row in self
+            .update_batch
+            .iter_mut()
+            .chain(self.dlc_batch.iter_mut())
+            .flat_map(|batch| &mut batch.rows)
+        {
+            if let Some(job) = row.job.as_mut().filter(|job| {
+                job.directory == folder
+                    && matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_))
+            }) {
+                if !job.download_dismissed {
+                    job.download_dismissed = true;
+                    dismissed += 1;
+                }
+            }
+            if row.job.as_ref().is_some_and(|job| {
+                job.directory == folder
+                    && job.merge_control.is_none()
+                    && job.verifying.is_none()
+                    && !matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_))
+            }) {
+                reset_download_row(row);
+                removed += 1;
+            }
+        }
+        if removed > 0 || dismissed > 0 {
+            self.persist_batch_jobs();
+            let _ = self
+                .log_sender
+                .send(format!("다운로드 작업 {removed}개 정리 · 재다운로드 가능"));
+        }
+    }
+
+    /// Reconcile externally deleted payloads or pre-fix orphan batch records.
+    /// Never clear a live/restored torrent, a merge worker, or a published
+    /// predecessor. A missing/unavailable downloads root is not proof.
+    pub(crate) fn reconcile_missing_batch_inputs(&mut self) {
+        let Some(engine) = &self.torrent_engine else {
+            return;
+        };
+        let mut removed = 0;
+        for row in self
+            .update_batch
+            .iter_mut()
+            .chain(self.dlc_batch.iter_mut())
+            .flat_map(|batch| &mut batch.rows)
+        {
+            if row.job.as_ref().is_some_and(|job| {
+                job.merge_control.is_none()
+                    && job.verifying.is_none()
+                    && !matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_))
+                    && (job.transfer_finished
+                        || matches!(job.status, update_batch::UpdateBatchJobStatus::Failed(_)))
+                    && !engine.has_registered_folder(&job.directory)
+                    && !self
+                        .pending_download_removals
+                        .values()
+                        .any(|folder| folder == &job.directory)
+                    && missing_local_download(&self.base_dir, job)
+            }) {
+                reset_download_row(row);
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.persist_batch_jobs();
+            let _ = self.log_sender.send(format!(
+                "이미 삭제된 다운로드 작업 {removed}개 자동 정리 · 재다운로드 가능"
+            ));
+        }
+    }
+
+    pub(crate) fn restore_detached_download_history(&self) {
+        let Some(engine) = &self.torrent_engine else {
+            return;
+        };
+        let mut groups =
+            std::collections::BTreeMap::<PathBuf, (String, Vec<(PathBuf, u64)>)>::new();
+        for row in self
+            .update_batch
+            .iter()
+            .chain(self.dlc_batch.iter())
+            .flat_map(|batch| &batch.rows)
+        {
+            // Publication lineage survives a list-only removal, but the
+            // explicitly dismissed download history must not resurrect.
+            let Some(job) = row
+                .job
+                .as_ref()
+                .filter(|job| job.transfer_finished && !job.download_dismissed)
+            else {
+                continue;
+            };
+            groups
+                .entry(job.directory.clone())
+                .or_insert_with(|| (row.name.clone(), Vec::new()))
+                .1
+                .push((job.output.clone(), job.expected_file_size));
+        }
+        let root = self.base_dir.join("downloads");
+        for (folder, (label, files)) in groups {
+            if let Err(error) = engine.restore_detached_history(&root, &folder, &label, &files) {
+                let _ = self
+                    .log_sender
+                    .send(format!("다운로드 완료 기록 복원 실패: {error}"));
+            }
+        }
     }
 
     #[cfg(test)]
@@ -839,6 +1078,7 @@ impl NslApp {
 
 impl NslApp {
     pub(crate) fn retry_failed_batch_merge_row(&mut self, index: usize) -> bool {
+        self.reconcile_missing_batch_inputs();
         let Some(job) = self
             .update_batch
             .as_mut()
@@ -854,6 +1094,9 @@ impl NslApp {
             return false;
         }
         job.status = update_batch::UpdateBatchJobStatus::Queued;
+        if let Some(engine) = &self.torrent_engine {
+            engine.reset_merge_handoff(&job.directory);
+        }
         job.recovering_since = None;
         self.status = "선택한 로컬 병합 작업 재시도 대기".into();
         self.persist_batch_jobs();
@@ -861,6 +1104,7 @@ impl NslApp {
     }
 
     pub(crate) fn retry_failed_batch_merges(&mut self) {
+        self.reconcile_missing_batch_inputs();
         let Some(batch) = self.update_batch.as_mut() else {
             return;
         };
@@ -873,6 +1117,9 @@ impl NslApp {
                 && matches!(job.status, update_batch::UpdateBatchJobStatus::Failed(_))
             {
                 job.status = update_batch::UpdateBatchJobStatus::Queued;
+                if let Some(engine) = &self.torrent_engine {
+                    engine.reset_merge_handoff(&job.directory);
+                }
                 job.recovering_since = None;
                 queued += 1;
             }
@@ -908,6 +1155,7 @@ impl NslApp {
     }
 
     fn start_missing_update_audit_active(&mut self) {
+        self.reconcile_missing_batch_inputs();
         let is_dlc = self.folder_filter == "MISSING_DLCS";
         if !is_dlc && self.folder_filter != "MISSING_UPDATES" {
             return;
@@ -1257,6 +1505,28 @@ impl NslApp {
             if available == 0 {
                 break;
             }
+            let job = batch.rows[index].job.as_mut().unwrap();
+            if self
+                .pending_download_removals
+                .values()
+                .any(|folder| folder == &job.directory)
+            {
+                continue;
+            }
+            if let Some(engine) = &self.torrent_engine {
+                match engine.prepare_merge(&job.directory) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    Err(error) => {
+                        job.status = update_batch::UpdateBatchJobStatus::Failed(error);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
             let predecessors =
                 match local_merge_predecessors(batch, index, None, self.dlc_batch.as_ref()) {
                     Ok(Some(paths)) => paths,
@@ -1365,6 +1635,10 @@ impl NslApp {
     /// isolated QA to exercise insufficient-capacity rejection without ever
     /// filling a user's disk or altering the real filesystem quota.
     pub(crate) fn queue_missing_updates_with_capacity(&mut self, available_bytes: u64) {
+        self.reconcile_missing_batch_inputs();
+        if self.batch_journal_dirty && !self.persist_batch_jobs() {
+            return;
+        }
         let Some(engine) = self.torrent_engine.as_deref() else {
             self.status = "토렌트 엔진을 사용할 수 없습니다".into();
             return;
@@ -1537,6 +1811,7 @@ impl NslApp {
                             expected_file_size: found.file.size,
                             original_size,
                             transfer_finished: false,
+                            download_dismissed: false,
                             recovering_since: None,
                             status: update_batch::UpdateBatchJobStatus::Queued,
                             verifying: None,

@@ -843,6 +843,7 @@ fn two_missing_dlcs_reuse_one_catalog_torrent_preview() {
             expected_file_size: 120,
             original_size: 500,
             transfer_finished: false,
+            download_dismissed: false,
             recovering_since: None,
             status: update_batch::UpdateBatchJobStatus::Queued,
             verifying: None,
@@ -1078,6 +1079,7 @@ fn dlc_merges_wait_for_prior_package_and_use_latest_published_result() {
         expected_file_size: 50,
         original_size: 100,
         transfer_finished: true,
+        download_dismissed: false,
         recovering_since: None,
         status: update_batch::UpdateBatchJobStatus::Queued,
         verifying: None,
@@ -1141,6 +1143,7 @@ fn stage26_three_thousand_dlc_predecessors_are_linear_and_fail_closed() {
             expected_file_size: 100,
             original_size: 200,
             transfer_finished: true,
+            download_dismissed: false,
             recovering_since: None,
             status: if i < 1500 {
                 update_batch::UpdateBatchJobStatus::Merged(
@@ -1243,6 +1246,7 @@ fn restored_grouped_dlcs_reconnect_by_folder_and_resume_after_download_error() {
             expected_file_size: 1024,
             original_size: 4096,
             transfer_finished: false,
+            download_dismissed: false,
             recovering_since: None,
             status: update_batch::UpdateBatchJobStatus::Failed("peer disconnected".into()),
             verifying: None,
@@ -1338,6 +1342,112 @@ fn restored_grouped_dlcs_reconnect_by_folder_and_resume_after_download_error() {
 }
 
 #[test]
+fn stage402_deleted_batch_records_are_queueable_again_without_losing_siblings() -> anyhow::Result<()>
+{
+    use update_batch::{UpdateBatchJob, UpdateBatchJobStatus as Status};
+    let (mut app, _dir) = seeded_app();
+    let ctx = run_app_ticks(&mut app, 2);
+    wait_for_rows(&mut app, &ctx);
+    let mut game = app.rows.iter().find(|row| row.has_base).unwrap().clone();
+    let base = u64::from_str_radix(&game.title_id, 16)? & !0x1fff;
+    game.missing_dlcs = (1..=3)
+        .map(|n| (format!("{:016X}", base | (0x1000 + n)), format!("DLC {n}")))
+        .collect();
+    let mut batch = update_batch::new_dlc_batch(&[game], &[], "");
+    assert_eq!(batch.rows.len(), 3);
+    batch.running = false;
+    let original = app.base_dir.join("original.nsz");
+    std::fs::write(&original, b"original")?;
+    let root = app.base_dir.join("downloads");
+    let gone = root.join("gone");
+    let kept = root.join("kept");
+    std::fs::create_dir_all(&kept)?;
+    let existing = kept.join("dlc1.nsp");
+    std::fs::write(&existing, b"verified download")?;
+    for (index, row) in batch.rows.iter_mut().enumerate() {
+        row.original_path = original.clone();
+        let directory = if index == 0 {
+            gone.clone()
+        } else {
+            kept.clone()
+        };
+        let status = if index == 2 {
+            let output = update_merge::expected_dlc_output(
+                &original,
+                &row.title_id,
+                row.dlc_id.as_deref().unwrap(),
+                0,
+            )?;
+            std::fs::write(&output, b"published")?;
+            Status::Merged(output)
+        } else {
+            Status::Failed("old sharing failure".into())
+        };
+        row.job = Some(UpdateBatchJob {
+            key: format!("t{index}"),
+            output: directory.join(format!("dlc{index}.nsp")),
+            directory,
+            expected_version: 0,
+            expected_file_size: 17,
+            original_size: 8,
+            transfer_finished: true,
+            download_dismissed: false,
+            recovering_since: None,
+            status,
+            verifying: None,
+            merge_control: None,
+        });
+    }
+    app.update_batch = Some(batch);
+    assert!(app.persist_batch_jobs());
+    app.reconcile_missing_batch_inputs();
+    let rows = &app.update_batch.as_ref().unwrap().rows;
+    assert!(
+        rows[0].job.is_none(),
+        "missing completed input must not block a new audit"
+    );
+    assert!(
+        rows[1].job.is_some(),
+        "existing failed input must be retained"
+    );
+    assert!(matches!(
+        rows[2].job.as_ref().unwrap().status,
+        Status::Merged(_)
+    ));
+    app.torrent_progress = vec![(
+        "r1".into(),
+        torrent::TorrentProgress {
+            output_folder: Some(kept.clone()),
+            finished: true,
+            ..Default::default()
+        },
+    )];
+    app.begin_batch_download_removal("r1")
+        .map_err(anyhow::Error::msg)?;
+    app.finish_batch_download_removal("r1", false);
+    assert!(app.update_batch.as_ref().unwrap().rows[1].job.is_some());
+    app.begin_batch_download_removal("r1")
+        .map_err(anyhow::Error::msg)?;
+    app.finish_batch_download_removal("r1", true);
+    let rows = &app.update_batch.as_ref().unwrap().rows;
+    assert!(rows[1].job.is_none());
+    assert!(matches!(
+        rows[2].job.as_ref().unwrap().status,
+        Status::Merged(_)
+    ));
+    assert_eq!(std::fs::read(&existing)?, b"verified download");
+    assert_eq!(std::fs::read(&original)?, b"original");
+    let journal = update_manifest::load(&app.base_dir)?.unwrap();
+    assert_eq!(journal.rows.len(), 1);
+    assert!(journal.rows[0].job.as_ref().unwrap().download_dismissed);
+    assert!(matches!(
+        journal.rows[0].job.as_ref().unwrap().status,
+        Status::Merged(_)
+    ));
+    Ok(())
+}
+
+#[test]
 fn stage210_completed_dlc_chain_preserves_existing_files_and_journal() -> anyhow::Result<()> {
     use update_batch::{UpdateBatchJob, UpdateBatchJobStatus as Status};
     let (mut app, _dir) = seeded_app();
@@ -1382,6 +1492,7 @@ fn stage210_completed_dlc_chain_preserves_existing_files_and_journal() -> anyhow
             expected_file_size: 1024,
             original_size: 8,
             transfer_finished: true,
+            download_dismissed: false,
             recovering_since: None,
             status,
             verifying,
@@ -1484,6 +1595,7 @@ fn isolated_real_finished_transfer_restart_runs_native_nsz_merge() -> anyhow::Re
                 expected_file_size: std::fs::metadata(&downloaded)?.len(),
                 original_size: std::fs::metadata(&base)?.len(),
                 transfer_finished: false,
+                download_dismissed: false,
                 recovering_since: None,
                 status: update_batch::UpdateBatchJobStatus::Queued,
                 verifying: None,
@@ -1601,6 +1713,7 @@ fn restored_batch_rebinds_new_torrent_key_by_output_folder_without_starting_merg
                 expected_file_size: 8192,
                 original_size: 123456,
                 transfer_finished: false,
+                download_dismissed: false,
                 recovering_since: None,
                 status: update_batch::UpdateBatchJobStatus::Queued,
                 verifying: None,
@@ -6738,6 +6851,7 @@ fn stage126_real_mixed_completed_jobs_scheduler() -> anyhow::Result<()> {
                 expected_file_size: std::fs::metadata(&patch)?.len(),
                 original_size: std::fs::metadata(&original)?.len(),
                 transfer_finished: finished,
+                download_dismissed: false,
                 recovering_since: None,
                 status: Status::Queued,
                 verifying: None,
@@ -6960,6 +7074,7 @@ fn local_partial_failure_recovery(group_fault: bool) -> anyhow::Result<()> {
             expected_file_size: expected_size,
             original_size: std::fs::metadata(&original)?.len(),
             transfer_finished: true,
+            download_dismissed: false,
             recovering_since: None,
             status: Status::Queued,
             verifying: None,
@@ -7171,6 +7286,7 @@ fn stage160_real_local_group_single_publication_and_recovery() -> anyhow::Result
             expected_file_size: expected_size,
             original_size: std::fs::metadata(&original)?.len(),
             transfer_finished: true,
+            download_dismissed: false,
             recovering_since: None,
             status: Status::Queued,
             verifying: None,

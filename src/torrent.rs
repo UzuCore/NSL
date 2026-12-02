@@ -232,6 +232,8 @@ pub enum EngineCommand {
     /// Remove a torrent from the session. The flag controls whether the
     /// downloaded files are deleted along with it.
     Cancel(String, bool),
+    /// Release a verified completed batch transfer without deleting data.
+    Handoff(String, PathBuf),
 }
 
 pub struct TorrentJob {
@@ -251,10 +253,31 @@ pub struct TorrentEngine {
     command_tx: mpsc::Sender<EngineCommand>,
     progress: Arc<Mutex<HashMap<String, TorrentProgress>>>,
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    handles: Arc<Mutex<HashMap<String, ManagedTorrentHandle>>>,
+    handoffs: Arc<Mutex<HashMap<String, HandoffState>>>,
     done_rx: Mutex<mpsc::Receiver<EngineNotice>>,
     counter: Arc<AtomicU64>,
 }
 
+/// Keep the completed UI row but not rqbit's writable storage.
+#[derive(Clone)]
+struct DetachedDownload {
+    folder: PathBuf,
+    canonical_folder: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+enum HandoffState {
+    Pending(u8),
+    Retry {
+        attempts: u8,
+        at: std::time::Instant,
+        error: String,
+    },
+    Detached(DetachedDownload),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_engine(
     default_folder: PathBuf,
     session_root: PathBuf,
@@ -262,6 +285,7 @@ fn spawn_engine(
     progress: Arc<Mutex<HashMap<String, TorrentProgress>>>,
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     handles: Arc<Mutex<HashMap<String, ManagedTorrentHandle>>>,
+    handoffs: Arc<Mutex<HashMap<String, HandoffState>>>,
     done_tx: mpsc::Sender<EngineNotice>,
 ) -> Result<()> {
     let (ready_tx, ready_rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
@@ -349,7 +373,6 @@ fn spawn_engine(
                     return Err(error);
                 }
             };
-            let _ = ready_tx.send(Ok(()));
             // Reconcile any deletion that reached rqbit's in-memory removal
             // but failed to persist session.json (including a crash after
             // creating its durable intent). The identity check must match
@@ -461,6 +484,8 @@ fn spawn_engine(
                     }
                 });
             }
+            // Publish readiness only after restored handles are registered.
+            let _ = ready_tx.send(Ok(()));
             // `run_job` must be able to register handles too, so wrap the
             // shared maps once more for the loop below.
             let loop_handles = handles.clone();
@@ -481,6 +506,7 @@ fn spawn_engine(
                 let default_folder_for_commands = default_folder.clone();
                 let mutation_gate = mutation_gate.clone();
                 let metadata_cache = metadata_cache.clone();
+                let handoffs = handoffs.clone();
                 runtime.spawn(async move {
                     let notice = match command {
                         EngineCommand::Add(job) => {
@@ -547,6 +573,45 @@ fn spawn_engine(
                                 result,
                             })
                         }
+                        EngineCommand::Handoff(key, folder) => {
+                            let _guard = mutation_gate.lock().await;
+                            let attempts = handoffs.lock().ok().and_then(|map| {
+                                match map.get(&key) {
+                                    Some(HandoffState::Pending(n)) => Some(*n),
+                                    _ => None,
+                                }
+                            });
+                            let Some(attempts) = attempts else { return; };
+                            let owned = completed_handoff_paths(&handles, &key, &folder, &default_folder_for_commands);
+                            let (result, detached) = match owned {
+                                Ok(owned) => {
+                                    let (result, removed) = remove_torrent(&session, &handles, &key, false, &persistence_folder).await;
+                                    (result, removed.then_some(owned))
+                                }
+                                Err(error) => (Err(error), None),
+                            };
+                            if let Some(owned) = detached {
+                                if let Ok(mut map) = handles.lock() { map.remove(&key); }
+                                if let Ok(mut map) = cancels.lock() { map.remove(&key); }
+                                if let Ok(mut map) = handoffs.lock() { map.insert(key.clone(), HandoffState::Detached(owned)); }
+                                if let Ok(mut map) = progress.lock() {
+                                    if let Some(row) = map.get_mut(&key) {
+                                        row.state = "완료 · 병합 인계".into();
+                                        row.paused = true;
+                                        row.finished = true;
+                                        row.error = None;
+                                        row.download_speed_bps = 0;
+                                    }
+                                }
+                            } else if let Ok(mut map) = handoffs.lock() {
+                                map.insert(key.clone(), HandoffState::Retry {
+                                    attempts,
+                                    at: std::time::Instant::now() + Duration::from_millis(500 * u64::from(attempts)),
+                                    error: result.as_ref().err().cloned().unwrap_or_else(|| "완료된 토렌트 파일 잠금 해제 실패".into()),
+                                });
+                            }
+                            Some(EngineNotice::Command { key, action: "handoff", result })
+                        }
                         EngineCommand::Cancel(key, delete_files) => {
                             let reservation = handles
                                 .lock()
@@ -569,7 +634,17 @@ fn spawn_engine(
                             // delete (e.g. a stale id) must not strand a
                             // cancelled but still-registered transfer.
                             let _guard = mutation_gate.lock().await;
-                            let (result, session_removed) =
+                            let detached = handoffs.lock().ok().and_then(|map| match map.get(&key) {
+                                Some(HandoffState::Detached(owned)) => Some(owned.clone()),
+                                _ => None,
+                            });
+                            let (result, session_removed) = if let Some(owned) = detached {
+                                let result = if delete_files {
+                                    delete_detached_download(&owned, &default_folder_for_commands)
+                                } else { Ok(()) };
+                                let removed = result.is_ok();
+                                (result, removed)
+                            } else {
                                 remove_torrent(
                                     &session,
                                     &handles,
@@ -577,8 +652,10 @@ fn spawn_engine(
                                     delete_files,
                                     &persistence_folder,
                                 )
-                                .await;
+                                .await
+                            };
                             if session_removed {
+                                if let Ok(mut map) = handoffs.lock() { map.remove(&key); }
                                 if let Ok(map) = cancels.lock() {
                                     if let Some(flag) = map.get(&key) {
                                         flag.store(true, Ordering::Release);
@@ -892,6 +969,152 @@ fn preflight_session_persistence(folder: &Path) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn preflight_session_persistence(_folder: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn ordinary_storage_entry(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate each component to prevent a junction from redirecting deletion.
+fn detached_owned_file(folder: &Path, relative: &Path) -> Result<Option<PathBuf>, String> {
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err("다운로드 삭제 파일명이 안전하지 않습니다".into());
+    }
+    let mut path = folder.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        path.push(part.as_os_str());
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Ok(meta)
+                if ordinary_storage_entry(&meta)
+                    && if parts.peek().is_some() {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file()
+                    } => {}
+            Ok(_) => {
+                return Err(
+                    "다운로드 파일 경로에 링크 또는 일반 파일이 아닌 항목이 있습니다".into(),
+                )
+            }
+            Err(error) => return Err(format!("다운로드 파일 확인 실패: {error}")),
+        }
+    }
+    Ok(Some(path))
+}
+
+fn completed_handoff_paths(
+    handles: &Mutex<HashMap<String, ManagedTorrentHandle>>,
+    key: &str,
+    folder: &Path,
+    default_folder: &Path,
+) -> Result<DetachedDownload, String> {
+    let handle = handles
+        .lock()
+        .ok()
+        .and_then(|map| map.get(key).cloned())
+        .ok_or_else(|| "병합 인계 대상 토렌트를 찾을 수 없습니다".to_owned())?;
+    if handle.output_folder() != folder
+        || !is_restorable_folder(folder, default_folder)
+        || !handle.stats().finished
+        || !handle.is_paused()
+    {
+        return Err("완료 및 일시정지가 확인된 토렌트만 병합에 인계할 수 있습니다".into());
+    }
+    let selected = handle
+        .only_files()
+        .map(|files| files.into_iter().collect::<HashSet<_>>());
+    let files = handle
+        .with_metadata(|metadata| {
+            metadata
+                .file_infos
+                .iter()
+                .enumerate()
+                .filter(|(i, info)| {
+                    !info.attrs.padding && selected.as_ref().is_none_or(|ids| ids.contains(i))
+                })
+                .map(|(_, info)| info.relative_filename.clone())
+                .collect::<Vec<_>>()
+        })
+        .map_err(|error| format!("병합 인계 파일 목록을 확인하지 못했습니다: {error:#}"))?;
+    if files.is_empty()
+        || files.iter().any(|path| {
+            path.as_os_str().is_empty()
+                || !path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+        })
+    {
+        return Err("병합 인계 파일 목록의 경로가 안전하지 않습니다".into());
+    }
+    let canonical_folder = folder
+        .canonicalize()
+        .map_err(|error| format!("병합 인계 폴더 확인 실패: {error}"))?;
+    if !std::fs::symlink_metadata(folder)
+        .is_ok_and(|meta| meta.is_dir() && ordinary_storage_entry(&meta))
+    {
+        return Err("병합 인계 폴더가 일반 디렉터리가 아닙니다".into());
+    }
+    Ok(DetachedDownload {
+        folder: folder.to_path_buf(),
+        canonical_folder,
+        files,
+    })
+}
+
+fn delete_detached_download(owned: &DetachedDownload, default_folder: &Path) -> Result<(), String> {
+    if !is_restorable_folder(&owned.folder, default_folder) {
+        return Err("다운로드 삭제 경로가 안전하지 않습니다".into());
+    }
+    let folder = match owned.folder.canonicalize() {
+        Ok(folder) => folder,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("다운로드 폴더 확인 실패: {error}")),
+    };
+    if folder != owned.canonical_folder
+        || !std::fs::symlink_metadata(&owned.folder)
+            .is_ok_and(|meta| meta.is_dir() && ordinary_storage_entry(&meta))
+    {
+        return Err("인계 이후 다운로드 폴더가 변경되어 삭제를 중단했습니다".into());
+    }
+    let mut existing = Vec::new();
+    for relative in &owned.files {
+        if let Some(path) = detached_owned_file(&owned.folder, relative)? {
+            if !path
+                .canonicalize()
+                .is_ok_and(|actual| actual.starts_with(&folder))
+            {
+                return Err("다운로드 파일이 전용 폴더 밖을 가리킵니다".into());
+            }
+            existing.push(path);
+        }
+    }
+    preflight_file_deletion(&existing)?;
+    for path in existing {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("인계 완료 다운로드 파일 삭제 실패: {error}"));
+            }
+        }
+    }
+    // Never recursively delete a folder that might also contain user files.
+    let _ = std::fs::remove_dir(&owned.folder);
     Ok(())
 }
 
@@ -1217,9 +1440,9 @@ async fn watch_torrent(
             }
         }
         if completed || error.is_some() {
-            // Release the file locks so emulators can open the freshly
-            // downloaded files immediately (rqbit keeps them open for seeding
-            // otherwise, and the emulator then fails with permission denied).
+            // Stop writes before reporting verified completion. rqbit's paused
+            // state still owns writable file handles; the batch app requests
+            // a separate journaled Handoff before native merge processing.
             let _guard = mutation_gate.lock().await;
             if cancel.load(Ordering::Acquire) {
                 return None;
@@ -1542,6 +1765,7 @@ impl TorrentEngine {
         let progress: Arc<Mutex<HashMap<String, TorrentProgress>>> = Arc::default();
         let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
         let handles: Arc<Mutex<HashMap<String, ManagedTorrentHandle>>> = Arc::default();
+        let handoffs = Arc::new(Mutex::new(HashMap::new()));
         spawn_engine(
             default_folder,
             session_root,
@@ -1549,12 +1773,15 @@ impl TorrentEngine {
             progress.clone(),
             cancels.clone(),
             handles.clone(),
+            handoffs.clone(),
             done_tx,
         )?;
         Ok(Self {
             command_tx,
             progress,
             cancels,
+            handles,
+            handoffs,
             done_rx: Mutex::new(done_rx),
             counter: Arc::new(AtomicU64::new(1)),
         })
@@ -1727,6 +1954,180 @@ impl TorrentEngine {
     /// Pause a running download. Downloaded bytes are kept.
     pub fn pause(&self, key: &str) {
         let _ = self.command_tx.send(EngineCommand::Pause(key.to_owned()));
+    }
+
+    /// Release only after the completed batch journal is durable. Match by
+    /// destination rather than a runtime key reused on restart.
+    pub(crate) fn prepare_merge(&self, folder: &Path) -> Result<bool, String> {
+        let matching = self
+            .handles
+            .lock()
+            .map_err(|_| "토렌트 인계 상태 잠금 실패".to_owned())?
+            .iter()
+            .filter(|(_, handle)| handle.output_folder() == folder)
+            .map(|(key, handle)| (key.clone(), handle.clone()))
+            .collect::<Vec<_>>();
+        let [(key, handle)] = matching.as_slice() else {
+            return if matching.is_empty() {
+                Ok(true)
+            } else {
+                Err("다운로드 폴더에 여러 토렌트가 등록되어 병합할 수 없습니다".into())
+            };
+        };
+        let stats = handle.stats();
+        if let Some(error) = stats.error {
+            return Err(error);
+        }
+        if !stats.finished && matches!(stats.state, TorrentStatsState::Paused) {
+            return Err("다운로드 완료 기록과 현재 토렌트 검증 상태가 다릅니다. 다운로드를 재개한 뒤 병합을 다시 시도하세요".into());
+        }
+        if !stats.finished || !handle.is_paused() {
+            return Ok(false);
+        }
+        let mut handoffs = self
+            .handoffs
+            .lock()
+            .map_err(|_| "토렌트 인계 상태 잠금 실패".to_owned())?;
+        let attempts = match handoffs.get(key) {
+            Some(HandoffState::Pending(_)) => return Ok(false),
+            Some(HandoffState::Detached(_)) => return Ok(true),
+            Some(HandoffState::Retry {
+                attempts, error, ..
+            }) if *attempts >= 3 => return Err(format!("다운로드 파일 잠금 해제 실패: {error}")),
+            Some(HandoffState::Retry { at, .. }) if *at > std::time::Instant::now() => {
+                return Ok(false)
+            }
+            Some(HandoffState::Retry { attempts, .. }) => attempts + 1,
+            None => 1,
+        };
+        handoffs.insert(key.clone(), HandoffState::Pending(attempts));
+        if self
+            .command_tx
+            .send(EngineCommand::Handoff(key.clone(), folder.to_path_buf()))
+            .is_err()
+        {
+            handoffs.remove(key);
+            return Err("토렌트 엔진이 종료되어 병합 인계를 요청할 수 없습니다".into());
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn reset_merge_handoff(&self, folder: &Path) {
+        let keys = self
+            .handles
+            .lock()
+            .ok()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, handle)| handle.output_folder() == folder)
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Ok(mut states) = self.handoffs.lock() {
+            for key in keys {
+                if matches!(states.get(&key), Some(HandoffState::Retry { .. })) {
+                    states.remove(&key);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn has_registered_folder(&self, folder: &Path) -> bool {
+        self.handles.lock().map_or(true, |map| {
+            map.values().any(|handle| handle.output_folder() == folder)
+        })
+    }
+
+    /// Rebuild completed history from the batch journal without re-registering
+    /// the torrent or reopening its writable storage on restart.
+    pub(crate) fn restore_detached_history(
+        &self,
+        root: &Path,
+        folder: &Path,
+        label: &str,
+        files: &[(PathBuf, u64)],
+    ) -> Result<(), String> {
+        if self.has_registered_folder(folder) || !is_restorable_folder(folder, root) {
+            return Ok(());
+        }
+        let canonical_folder = match folder.canonicalize() {
+            Ok(path) => path,
+            Err(_) => return Ok(()),
+        };
+        if !std::fs::symlink_metadata(folder)
+            .is_ok_and(|meta| meta.is_dir() && ordinary_storage_entry(&meta))
+        {
+            return Ok(());
+        }
+        let mut owned = Vec::new();
+        let mut bytes = 0u64;
+        for (path, expected) in files {
+            let Ok(relative) = path.strip_prefix(folder) else {
+                continue;
+            };
+            if relative.as_os_str().is_empty()
+                || !relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            {
+                continue;
+            }
+            if *expected == 0
+                || !std::fs::symlink_metadata(path)
+                    .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == *expected)
+                || !detached_owned_file(folder, relative).is_ok_and(|path| path.is_some())
+                || !path
+                    .canonicalize()
+                    .is_ok_and(|actual| actual.starts_with(&canonical_folder))
+            {
+                continue;
+            }
+            if !owned.contains(&relative.to_path_buf()) {
+                owned.push(relative.to_path_buf());
+                bytes = bytes.saturating_add(*expected);
+            }
+        }
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let mut handoffs = self
+            .handoffs
+            .lock()
+            .map_err(|_| "다운로드 완료 기록 잠금 실패".to_owned())?;
+        let mut progress = self
+            .progress
+            .lock()
+            .map_err(|_| "다운로드 목록 잠금 실패".to_owned())?;
+        if progress
+            .values()
+            .any(|row| row.output_folder.as_deref() == Some(folder))
+        {
+            return Ok(());
+        }
+        let key = format!("d{}", self.counter.fetch_add(1, Ordering::Relaxed));
+        handoffs.insert(
+            key.clone(),
+            HandoffState::Detached(DetachedDownload {
+                folder: folder.to_path_buf(),
+                canonical_folder,
+                files: owned,
+            }),
+        );
+        progress.insert(
+            key,
+            TorrentProgress {
+                name: label.into(),
+                output_folder: Some(folder.to_path_buf()),
+                total_bytes: bytes,
+                progress_bytes: bytes,
+                finished: true,
+                paused: true,
+                state: "완료 · 병합 인계".into(),
+                ..Default::default()
+            },
+        );
+        Ok(())
     }
 
     /// Resume a paused download.

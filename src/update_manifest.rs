@@ -42,6 +42,8 @@ struct SavedJob {
     expected_file_size: u64,
     original_size: u64,
     transfer_finished: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    download_dismissed: bool,
     status: UpdateBatchJobStatus,
 }
 
@@ -130,6 +132,7 @@ fn snapshot_jobs(batch: &UpdateBatch) -> Vec<SavedJob> {
                 expected_file_size: job.expected_file_size,
                 original_size: job.original_size,
                 transfer_finished: job.transfer_finished,
+                download_dismissed: job.download_dismissed,
                 status: job.status.clone(),
             })
         })
@@ -347,14 +350,18 @@ fn restore_batch(kind: BatchKind, jobs: Vec<SavedJob>) -> Option<UpdateBatch> {
     }
     let mut rows = Vec::with_capacity(jobs.len());
     for saved in jobs {
-        let status = if matches!(saved.status, UpdateBatchJobStatus::Verifying) {
-            // The worker did not survive exit. A recorded completed transfer
-            // is safe to verify/merge again; a partial transfer must wait for
-            // the restored librqbit session to report actual completion.
-            UpdateBatchJobStatus::Queued
-        } else {
-            saved.status
-        };
+        let retry_legacy_handoff = saved.transfer_finished
+            && saved.download_file.is_file()
+            && matches!(&saved.status, UpdateBatchJobStatus::Failed(error) if error == "업데이트 CNMT를 읽을 수 없어 병합을 중단합니다" || error.contains("(os error 32)") || error.contains("(os error 33)"));
+        let status =
+            if matches!(saved.status, UpdateBatchJobStatus::Verifying) || retry_legacy_handoff {
+                // The worker did not survive exit. A recorded completed transfer
+                // is safe to verify/merge again; a partial transfer must wait for
+                // the restored librqbit session to report actual completion.
+                UpdateBatchJobStatus::Queued
+            } else {
+                saved.status
+            };
         let job = UpdateBatchJob {
             key: saved.engine_key,
             directory: saved.download_folder,
@@ -363,6 +370,7 @@ fn restore_batch(kind: BatchKind, jobs: Vec<SavedJob>) -> Option<UpdateBatch> {
             expected_file_size: saved.expected_file_size,
             original_size: saved.original_size,
             transfer_finished: saved.transfer_finished,
+            download_dismissed: saved.download_dismissed,
             recovering_since: Some(std::time::Instant::now()),
             status,
             verifying: None,
@@ -435,6 +443,7 @@ mod tests {
                     expected_file_size: 8192,
                     original_size: 900,
                     transfer_finished: true,
+                    download_dismissed: false,
                     recovering_since: None,
                     status: UpdateBatchJobStatus::Verifying,
                     verifying: None,

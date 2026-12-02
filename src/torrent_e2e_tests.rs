@@ -1153,8 +1153,8 @@ fn real_patch_loopback_torrent_to_restarted_batch_and_native_merge() -> anyhow::
                     );
                     anyhow::ensure!(copied_bytes_seen, "No live peer transfer recorded");
                     anyhow::ensure!(peer_seen, "No real loopback BitTorrent peer observed");
-                    // The engine emits this notice only AFTER pausing and
-                    // unlocking its completed file handles.
+                    // This notice proves completion and stopped writes. The
+                    // batch persists it before requesting the storage handoff.
                     app.handle_missing_update_completion(&key, &result);
                     let completed = crate::update_manifest::load(&app_dir)?
                         .context("Completed torrent was not journaled")?;
@@ -3278,6 +3278,148 @@ fn stage55_preview_cache_survives_peer_outage_and_restart() -> anyhow::Result<()
         "STAGE55_OFFLINE_CACHE_PASS elapsed_s={:.3}",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+/// Repeat completed transfer and durable removal on one engine instance.
+#[test]
+#[ignore = "real loopback completed-storage handoff, explicit deletion and same-magnet re-download"]
+fn stage401_completed_batch_handoff_releases_writer_and_redownloads() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let seed_dir = root.path().join("seed");
+    let downloads = root.path().join("client").join("downloads");
+    std::fs::create_dir_all(&seed_dir)?;
+    let source = seed_dir.join("handoff.bin");
+    let payload: Vec<u8> = (0..262144usize).map(|i| ((i * 37) % 251) as u8).collect();
+    std::fs::write(&source, &payload)?;
+    let (_rt, _seeder, _handle, _tracker, magnet) =
+        local_file_seeder(&source, &seed_dir, 1024 * 1024);
+    let mut engine = TorrentEngine::new(downloads.clone())?;
+    let preview = engine
+        .preview_files(&magnet)?
+        .receiver
+        .recv_timeout(Duration::from_secs(25))?
+        .map_err(anyhow::Error::msg)?;
+    for cycle in 0..3 {
+        let name = format!("batch-handoff-{cycle}");
+        let folder = downloads.join(&name);
+        let key = engine.start_download_selected(
+            "handoff",
+            &magnet,
+            PathBuf::from(&name),
+            Some(preview.torrent_bytes.clone()),
+            Some(vec![0]),
+        )?;
+        let start = Instant::now();
+        loop {
+            let (progress, notices) = engine.poll();
+            anyhow::ensure!(
+                progress.iter().all(|(_, row)| row.error.is_none()),
+                "download failed: {progress:?}"
+            );
+            let mut complete = false;
+            for notice in notices {
+                if let EngineNotice::Download { key: id, result } = notice {
+                    if id == key {
+                        result.map_err(anyhow::Error::msg)?;
+                        complete = true;
+                    }
+                }
+            }
+            if complete {
+                break;
+            }
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "download timed out"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let path = folder.join("handoff.bin");
+        let sentinel = folder.join("user-owned.bin");
+        std::fs::write(&sentinel, b"do not remove")?;
+        let start = Instant::now();
+        while !engine.prepare_merge(&folder).map_err(anyhow::Error::msg)? {
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(15),
+                "handoff timed out"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).share_mode(1);
+            let guard = opts.open(&path)?;
+            assert_eq!(guard.metadata()?.len(), payload.len() as u64);
+        }
+        assert_eq!(std::fs::read(&path)?, payload);
+        let session_path = downloads
+            .parent()
+            .unwrap()
+            .join("torrent-session/session.json");
+        let journal: serde_json::Value = serde_json::from_slice(&std::fs::read(&session_path)?)?;
+        assert!(journal["torrents"]
+            .as_object()
+            .is_some_and(|m| m.is_empty()));
+        let key = if cycle == 2 {
+            drop(engine);
+            engine = TorrentEngine::new(downloads.clone())?;
+            assert!(!engine.has_registered_folder(&folder));
+            engine
+                .restore_detached_history(
+                    &downloads,
+                    &folder,
+                    "restored handoff",
+                    &[(path.clone(), payload.len() as u64)],
+                )
+                .map_err(anyhow::Error::msg)?;
+            let (rows, _) = engine.poll();
+            let (id, row) = rows
+                .into_iter()
+                .find(|(_, row)| row.output_folder.as_deref() == Some(folder.as_path()))
+                .ok_or_else(|| anyhow::anyhow!("Missing restored detached history"))?;
+            assert!(row.finished);
+            assert!(id.starts_with('d'));
+            id
+        } else {
+            key
+        };
+        let delete = cycle != 1;
+        engine.cancel(&key, delete);
+        let start = Instant::now();
+        loop {
+            let (progress, notices) = engine.poll();
+            for notice in notices {
+                if let EngineNotice::Command {
+                    key: id, result, ..
+                } = notice
+                {
+                    if id == key {
+                        result.map_err(anyhow::Error::msg)?;
+                    }
+                }
+            }
+            if progress.iter().all(|(id, _)| id != &key) {
+                break;
+            }
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(15),
+                "detached removal timed out"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(path.is_file(), !delete);
+        assert_eq!(std::fs::read(&sentinel)?, b"do not remove");
+        assert_eq!(std::fs::read(&source)?, payload);
+        println!(
+            "STAGE401_HANDOFF_REDOWNLOAD_PASS cycle={} delete={} bytes={}",
+            cycle + 1,
+            delete,
+            payload.len()
+        );
+    }
     Ok(())
 }
 

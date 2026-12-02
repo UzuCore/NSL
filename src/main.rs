@@ -879,6 +879,9 @@ struct NslApp {
     download_scroll_reset: bool,
     torrent_polled_at: Option<std::time::Instant>,
     download_delete_confirm: Option<(String, String)>,
+    /// Match a confirmed removal to its original folder even after the
+    /// engine has removed the progress row or reused a restored key.
+    pending_download_removals: HashMap<String, PathBuf>,
     cache_info: Option<String>,
     shortcuts_open: bool,
     about_open: bool,

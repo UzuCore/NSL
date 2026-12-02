@@ -647,6 +647,9 @@ impl NslApp {
                             action,
                             result,
                         } => {
+                            if action == "remove" {
+                                self.finish_batch_download_removal(&key, result.is_ok());
+                            }
                             if let Err(error) = result {
                                 if action == "retry" && error.contains("이미 복구 중") {
                                     // A rapid double click was safely deduplicated;
@@ -658,6 +661,7 @@ impl NslApp {
                                     "resume" => "재개",
                                     "retry" => "재시도",
                                     "remove" => "삭제",
+                                    "handoff" => "병합 인계",
                                     _ => action,
                                 };
                                 self.status = format!("다운로드 {action_name} 실패: {error}");
@@ -700,6 +704,7 @@ impl NslApp {
                     self.download_selected = None;
                 }
                 self.torrent_progress = snapshot;
+                self.reconcile_missing_batch_inputs();
             }
         }
         self.poll_missing_update_audit(ctx);
@@ -2789,7 +2794,11 @@ impl NslApp {
             if let Some(confirmed) = choice {
                 self.download_delete_confirm = None;
                 if let Some(delete_files) = confirmed {
-                    if let Some(engine) = &self.torrent_engine {
+                    if let Some(engine) = self.torrent_engine.clone() {
+                        if let Err(error) = self.begin_batch_download_removal(&key) {
+                            self.status = error;
+                            return;
+                        }
                         if delete_files {
                             engine.cancel(&key, true);
                         } else {

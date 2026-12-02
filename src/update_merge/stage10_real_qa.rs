@@ -99,22 +99,20 @@ fn isolated_real_nsz_patch_to_xci_without_intermediate_nsp() -> Result<()> {
     let mut keys = KeySet::load_with_local_title_keys(&prod_keys)?;
     let sources = [base.clone(), patch.clone()];
     let options = MergeOptions {
-        output_format: MergeFormat::Nsp,
+        output_format: MergeFormat::Xci,
         compress_after: false,
         use_game_title: false,
         decompression_threads: 2,
         compression: compression_options(),
     };
-    let tool = private.path().join("_external_tool_disabled.exe");
     let started = Instant::now();
     let mut selected_bytes = 0u64;
     let mut entry_hashes = Vec::<(String, u64, [u8; 32])>::new();
-    let outputs = merge::merge_packages_selected(
+    let outputs = merge::merge_packages_selected_native(
         &sources,
         private.path(),
         true,
         private.path(),
-        &tool,
         &prod_keys,
         &mut keys,
         &options,

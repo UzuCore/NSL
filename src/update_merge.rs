@@ -142,6 +142,13 @@ impl OutputKind {
             Self::Xcz => "xcz",
         }
     }
+
+    fn native_intermediate_format(self) -> MergeFormat {
+        match self {
+            Self::Nsp | Self::Nsz => MergeFormat::Nsp,
+            Self::Xci | Self::Xcz => MergeFormat::Xci,
+        }
+    }
 }
 
 fn output_for_game(original: &Path, base_id: &str, version: i64) -> Result<(PathBuf, OutputKind)> {
@@ -990,15 +997,20 @@ fn compose_native_sources(
     control: &MergeControl,
 ) -> Result<PathBuf> {
     let cancelled = &control.cancelled;
+    let intermediate_format = format.native_intermediate_format();
+    let card_output = intermediate_format == MergeFormat::Xci;
     let options = MergeOptions {
-        output_format: MergeFormat::Nsp,
+        // The core validates the returned extension, including selected-file
+        // callbacks. Declare the actual uncompressed intermediate container;
+        // NSL applies the requested final compression after the callback.
+        output_format: intermediate_format,
         compress_after: false,
         use_game_title: false,
         decompression_threads: 2,
         compression: compression_options(),
     };
     let mut logs = Vec::new();
-    let merged_outputs = if matches!(format, OutputKind::Xci | OutputKind::Xcz) {
+    let merged_outputs = if card_output {
         // The CNMT selector already materializes only the required
         // NCAs/tickets. Feed them straight into the native gamecard
         // writer while its workspace is alive: do not also assemble a
@@ -1431,6 +1443,20 @@ mod stage29_fallback_qa;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage400_native_merge_intermediate_format_matches_core_output_contract() {
+        for (kind, intermediate, compressed) in [
+            (OutputKind::Nsp, "nsp", false),
+            (OutputKind::Nsz, "nsp", true),
+            (OutputKind::Xci, "xci", false),
+            (OutputKind::Xcz, "xci", true),
+        ] {
+            let format = kind.native_intermediate_format();
+            assert_eq!(format.output_extension(false), intermediate);
+            assert_eq!(format.output_extension(compressed), kind.extension());
+        }
+    }
 
     #[test]
     fn stage27_orphan_merge_reaper_only_removes_same_destination_and_dead_ownership() -> Result<()>

@@ -664,6 +664,14 @@ impl NslApp {
         // Use only completed files with an identical physical source path.
         type Member<'a> = (BatchKind, usize, &'a update_batch::UpdateBatchRow);
         let mut groups = std::collections::BTreeMap::<(String, PathBuf), Vec<Member<'_>>>::new();
+        // All selected DLCs from a torrent share one storage handoff. Poll it
+        // once per folder per planning pass, not once per selected file.
+        let mut handoff_ready: HashMap<&Path, bool> = HashMap::new();
+        let pending: HashSet<&Path> = self
+            .pending_download_removals
+            .values()
+            .map(PathBuf::as_path)
+            .collect();
         for batch in batches.filter(|b| !b.running) {
             for (index, row) in batch.rows.iter().enumerate() {
                 let Some(job) = &row.job else {
@@ -677,14 +685,14 @@ impl NslApp {
                     && job.merge_control.is_none()
                     && job.expected_file_size > 0
                     && job.original_size > 0
-                    && !self
-                        .pending_download_removals
-                        .values()
-                        .any(|folder| folder == &job.directory)
-                    && self
-                        .torrent_engine
-                        .as_ref()
-                        .is_none_or(|engine| engine.prepare_merge(&job.directory) == Ok(true))
+                    && !pending.contains(job.directory.as_path())
+                    && *handoff_ready
+                        .entry(job.directory.as_path())
+                        .or_insert_with(|| {
+                            self.torrent_engine.as_ref().is_none_or(|engine| {
+                                engine.prepare_merge(&job.directory) == Ok(true)
+                            })
+                        })
                 {
                     let identity = (row.title_id.to_ascii_uppercase(), row.original_path.clone());
                     if !self.local_merge_group_excluded.contains(&identity) {
@@ -984,16 +992,22 @@ impl NslApp {
                 groups.entry(job.directory.clone()).or_default().push(row);
             }
         }
+        // One DB query and one content index per published output. A folder
+        // containing many DLCs no longer scans the same CNMT vector per row.
+        type ContentVersions = HashMap<String, HashMap<String, i64>>;
         let mut indexed =
-            HashMap::<PathBuf, Option<(Vec<scanner::Content>, torrent::BatchCleanupFile)>>::new();
+            HashMap::<PathBuf, Option<(ContentVersions, torrent::BatchCleanupFile)>>::new();
+        let mut original_safe: HashMap<&Path, bool> = HashMap::new();
+        let pending: HashSet<&Path> = self
+            .pending_download_removals
+            .values()
+            .map(PathBuf::as_path)
+            .collect();
         let mut ready = Vec::new();
         for (folder, rows) in groups {
             if folder.parent() != Some(root.as_path())
                 || engine.has_registered_folder(&folder)
-                || self
-                    .pending_download_removals
-                    .values()
-                    .any(|pending| pending == &folder)
+                || pending.contains(folder.as_path())
             {
                 continue;
             }
@@ -1001,46 +1015,117 @@ impl NslApp {
             let mut outputs = std::collections::BTreeMap::new();
             let mut absent = true;
             let valid = rows.iter().all(|row| {
-                let Some(job) = &row.job else { return false; };
-                let Status::Merged(output) = &job.status else { return false; };
-                let Some(modified) = job.download_modified else { return false; };
-                if !job.transfer_finished || job.download_dismissed || job.verifying.is_some() || job.merge_control.is_some()
-                    || job.expected_file_size == 0 || !publications.contains(output) || output == &row.original_path
-                    || !job.output.starts_with(&folder) || !row.original_path.canonicalize().is_ok_and(|path| !path.starts_with(&canonical_root)) {
+                let Some(job) = &row.job else {
+                    return false;
+                };
+                let Status::Merged(output) = &job.status else {
+                    return false;
+                };
+                let Some(modified) = job.download_modified else {
+                    return false;
+                };
+                if !job.transfer_finished
+                    || job.download_dismissed
+                    || job.verifying.is_some()
+                    || job.merge_control.is_some()
+                    || job.expected_file_size == 0
+                    || !publications.contains(output)
+                    || output == &row.original_path
+                    || !job.output.starts_with(&folder)
+                    || !*original_safe
+                        .entry(row.original_path.as_path())
+                        .or_insert_with(|| {
+                            row.original_path
+                                .canonicalize()
+                                .is_ok_and(|path| !path.starts_with(&canonical_root))
+                        })
+                {
                     return false;
                 }
-                if !indexed.contains_key(output) {
-                    let contents = (|| -> anyhow::Result<(Vec<scanner::Content>, torrent::BatchCleanupFile)> {
+                let entry = indexed.entry(output.clone()).or_insert_with(|| {
+                    (|| -> anyhow::Result<(ContentVersions, torrent::BatchCleanupFile)> {
                         let path = output.canonicalize()?;
-                        anyhow::ensure!(!path.starts_with(&canonical_root), "publication inside download storage");
+                        anyhow::ensure!(
+                            !path.starts_with(&canonical_root),
+                            "publication inside download storage"
+                        );
                         let meta = std::fs::symlink_metadata(output)?;
-                        anyhow::ensure!(meta.file_type().is_file(), "publication is not an ordinary file");
+                        anyhow::ensure!(
+                            meta.file_type().is_file(),
+                            "publication is not an ordinary file"
+                        );
                         let modified = meta.modified()?;
-                        let mtime = modified.duration_since(std::time::UNIX_EPOCH)?.as_secs_f64();
-                        let contents = self.db.indexed_contents_at(&normalize_scan_path(output), i64::try_from(meta.len())?, mtime)?;
-                        Ok((contents, torrent::BatchCleanupFile { path: output.clone(), size: meta.len(), modified }))
-                    })().ok();
-                    indexed.insert(output.clone(), contents);
-                }
-                let Some((contents, stamp)) = &indexed[output] else { return false; };
-                let trusted = |content: &scanner::Content| matches!(content.source.as_str(), "header_cnmt" | "header_native" | "header_native_card");
-                let contains = |kind: &str, id: &str, version: i64| contents.iter().any(|content| {
-                    trusted(content) && content.content_type == kind && content.version >= version
-                        && content.title_id.as_deref().is_some_and(|actual| actual.eq_ignore_ascii_case(id))
+                        let mtime = modified
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_secs_f64();
+                        let contents = self.db.indexed_contents_at(
+                            &normalize_scan_path(output),
+                            i64::try_from(meta.len())?,
+                            mtime,
+                        )?;
+                        let mut versions = ContentVersions::new();
+                        for content in contents.into_iter().filter(|content| {
+                            matches!(
+                                content.source.as_str(),
+                                "header_cnmt" | "header_native" | "header_native_card"
+                            )
+                        }) {
+                            if let Some(id) = content.title_id {
+                                versions
+                                    .entry(content.content_type)
+                                    .or_default()
+                                    .entry(id.to_ascii_uppercase())
+                                    .and_modify(|version| {
+                                        *version = (*version).max(content.version)
+                                    })
+                                    .or_insert(content.version);
+                            }
+                        }
+                        Ok((
+                            versions,
+                            torrent::BatchCleanupFile {
+                                path: output.clone(),
+                                size: meta.len(),
+                                modified,
+                            },
+                        ))
+                    })()
+                    .ok()
                 });
-                if !contains("base", &row.title_id, 0) { return false; }
+                let Some((contents, stamp)) = entry else {
+                    return false;
+                };
+                let contains = |kind: &str, id: &str, version: i64| {
+                    contents
+                        .get(kind)
+                        .and_then(|by_id| by_id.get(&id.to_ascii_uppercase()))
+                        .is_some_and(|actual| *actual >= version)
+                };
+                if !contains("base", &row.title_id, 0) {
+                    return false;
+                }
                 let (kind, id) = if let Some(dlc) = &row.dlc_id {
                     ("dlc", dlc.clone())
                 } else {
-                    let Ok(base) = u64::from_str_radix(&row.title_id, 16) else { return false; };
+                    let Ok(base) = u64::from_str_radix(&row.title_id, 16) else {
+                        return false;
+                    };
                     ("update", format!("{:016X}", base | 0x800))
                 };
-                if !contains(kind, &id, job.expected_version) { return false; }
+                if !contains(kind, &id, job.expected_version) {
+                    return false;
+                }
                 outputs.insert(output.clone(), stamp.clone());
                 absent &= missing_local_download(&self.base_dir, job);
-                let input = torrent::BatchCleanupFile { path: job.output.clone(), size: job.expected_file_size, modified };
+                let input = torrent::BatchCleanupFile {
+                    path: job.output.clone(),
+                    size: job.expected_file_size,
+                    modified,
+                };
                 if let Some(prior) = inputs.insert(job.output.clone(), input) {
-                    if prior.size != job.expected_file_size || prior.modified != modified { return false; }
+                    if prior.size != job.expected_file_size || prior.modified != modified {
+                        return false;
+                    }
                 }
                 true
             });

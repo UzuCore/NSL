@@ -4,9 +4,9 @@
 
 **[최신 버전 다운로드](https://github.com/UzuCore/NSL/releases/latest)** · **[전체 릴리스](https://github.com/UzuCore/NSL/releases)** · **[수동 빌드 실행](https://github.com/UzuCore/NSL/actions/workflows/windows-build.yml)**
 
-> **배포 및 개발 기준 (2026-12-02)**
+> **배포 및 개발 기준 (2026-12-03)**
 >
-> 이전 확정 배포는 [Build 29 (2026-11-29)](https://github.com/UzuCore/NSL/releases/tag/build-20261129-105438-KST-r29), `bd70e6f`입니다. 최신 배포는 상단 Releases 링크에서 확인하세요. 소스 변경과 배포는 별도이며 GitHub Actions 검증 후 공개 ZIP을 게시합니다.
+> 이전 확정 배포는 [Build 32 (2026-12-03)](https://github.com/UzuCore/NSL/releases/tag/build-20261203-092732-KST-r32), `a61941b`입니다. 최신 배포는 상단 Releases 링크에서 확인하세요. 소스 변경과 배포는 별도이며 GitHub Actions 검증 후 공개 ZIP을 게시합니다.
 
 ## 주요 기능
 
@@ -24,7 +24,7 @@
 | 업데이트 | GitHub Releases의 검증된 ZIP을 이용한 프로그램 자체 업데이트 |
 
 게임 파일을 분석하고 압축 형식을 변환하는 주요 기능은 **Rust로 직접 구현**되어 있으며, 별도의 Python 실행 환경이나 `nstool`, `hactool`, `hactoolnet`, `hacbuild`, `nsz.exe`, `7z.exe` 등 외부 ROM 도구 설치가 필요하지 않습니다.
-NSRP Stage 11000 (`6c63524`)의 MIT 네이티브 코어를 `vendor/nsrp-core`에 통합합니다. NSL 전용 메타데이터·병합 API는 외부 도구 경로를 요구하지 않으며, 키가 있을 때 일반 압축 해제에도 최신 네이티브 무결성 검증·복원 경로를 사용합니다. **롬 분석·압축 변환에 외부 콘솔 도구를 실행하지 않으며**, 탐색기 열기·사용자 지정 에뮬레이터 실행·자체 업데이트에 필요한 Windows 시스템 프로그램 호출은 별도로 유지됩니다.
+NSRP Stage 11018 (`995c3eb`, 개발 커밋)의 MIT 네이티브 코어를 `vendor/nsrp-core`에 통합합니다. NSL 전용 메타데이터·병합 API는 외부 도구 경로를 요구하지 않으며, 키가 있을 때 일반 압축 해제에도 최신 네이티브 무결성 검증·복원 경로를 사용합니다. **롬 분석·압축 변환에 외부 콘솔 도구를 실행하지 않으며**, 탐색기 열기·사용자 지정 에뮬레이터 실행·자체 업데이트에 필요한 Windows 시스템 프로그램 호출은 별도로 유지됩니다.
 
 ## 다운로드 및 사용
 

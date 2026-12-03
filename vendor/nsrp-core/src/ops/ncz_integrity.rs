@@ -170,12 +170,12 @@ pub(crate) fn copy_raw_member_verified_with_progress<R: Read + Seek, W: Read + W
     while left != 0 {
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         let n = left.min(scratch.len() as u64) as usize;
-        reader.read_exact(&mut scratch[..n])?;
+        crate::cancel_io::CancelIo::new(&mut *reader, cancel).read_exact(&mut scratch[..n])?;
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         if let Some(hash) = &mut digest {
             hash.update(&scratch[..n]);
         }
-        out.write_all(&scratch[..n])?;
+        crate::cancel_io::CancelIo::new(&mut *out, cancel).write_all(&scratch[..n])?;
         left -= n as u64;
         progress(size - left, size);
     }
@@ -298,7 +298,12 @@ pub(crate) fn prepare_verified_ncz_region<R: Read + Seek>(
     cancel: &AtomicBool,
 ) -> Result<crate::formats::ncz_stream::PreparedNczRegion> {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    let prepared = crate::formats::ncz_stream::prepare_ncz_region(reader, offset, encoded_size)?;
+    let prepared = crate::formats::ncz_stream::prepare_ncz_region_with_cancel(
+        reader,
+        offset,
+        encoded_size,
+        cancel,
+    )?;
     if let Some(record) = expected {
         crate::integrity::require_match(
             record.size == prepared.size() && record.hash != [0; 32],
@@ -345,7 +350,12 @@ pub(crate) fn materialize_entry_verified(
     );
     let prepared = is_ncz
         .then(|| {
-            crate::formats::ncz_stream::prepare_ncz_region(&mut reader, entry.offset, entry.size)
+            crate::formats::ncz_stream::prepare_ncz_region_with_cancel(
+                &mut reader,
+                entry.offset,
+                entry.size,
+                cancel,
+            )
         })
         .transpose()?;
     let size = prepared.as_ref().map_or(entry.size, |p| p.size());
@@ -471,6 +481,7 @@ pub(crate) fn verify_raw_member_region<R: Read + Seek>(
     offset
         .checked_add(size)
         .context("Raw verification extent overflow")?;
+    let mut reader = crate::cancel_io::CancelIo::new(reader, cancel);
     reader.seek(SeekFrom::Start(offset))?;
     let mut digest = Sha256::new();
     let mut left = size;
@@ -489,7 +500,7 @@ pub(crate) fn verify_raw_member_region<R: Read + Seek>(
     if let (Some(keys), Some(title)) = (keys, expected.title_id.as_deref())
         && keys.prod_key("header_key").is_some()
         && validate_legacy_ticketless_nca_reader_for_hash(
-            reader,
+            &mut reader,
             offset,
             size,
             title,
@@ -584,7 +595,8 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
                 None => {}
             }
         } else {
-            stage.seek(SeekFrom::Start(start))?;
+            let mut stage_reader = crate::cancel_io::CancelIo::new(&mut *stage, cancel);
+            stage_reader.seek(SeekFrom::Start(start))?;
             let mut hash = Sha256::new();
             let (mut read_time, mut hash_time) = (Duration::ZERO, Duration::ZERO);
             let mut left = size;
@@ -592,7 +604,7 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
                 ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
                 let count = left.min(buf.len() as u64) as usize;
                 let started = trace.then(Instant::now);
-                stage.read_exact(&mut buf[..count])?;
+                stage_reader.read_exact(&mut buf[..count])?;
                 ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
                 if let Some(started) = started {
                     read_time += started.elapsed();

@@ -1,3 +1,4 @@
+use crate::cancel_io::CancelIo;
 use crate::formats::{
     nca::{CryptoSpanIndex, NczPlan},
     ncz::{
@@ -105,8 +106,11 @@ where
         "NCZ source extent overflow"
     );
     let crypto = CryptoSpanIndex::new(&plan.crypto_spans, nca_size)?;
-    out.write_all(&plan.original_bytes)?;
-    write_section_table(&mut *out, &plan.sections)?;
+    {
+        let mut header_out = CancelIo::new(&mut *out, cancel);
+        header_out.write_all(&plan.original_bytes)?;
+        write_section_table(&mut header_out, &plan.sections)?;
+    }
     if block_mode {
         write_block_body(
             reader,
@@ -220,6 +224,18 @@ pub(crate) fn parse_ncz_slice_header(data: &[u8]) -> Result<NczHeader> {
     })
 }
 
+/// Validate metadata with cancellation between short reads or seeks.
+pub(crate) fn prepare_ncz_region_with_cancel<R: Read + Seek>(
+    reader: &mut R,
+    base: u64,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Result<PreparedNczRegion> {
+    let prepared = prepare_ncz_region(&mut CancelIo::new(reader, cancel), base, size)?;
+    crate::cancel_io::check(cancel)?;
+    Ok(prepared)
+}
+
 /// Read only bounded NCZ metadata to predict the reconstructed NCA size.
 /// This does not allocate/decode the NCA body and can reject unsupported
 /// XCI capacity tiers before creating multi-gigabyte temporary files.
@@ -256,7 +272,7 @@ where
     F: FnMut(u64, u64),
 {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let prepared = prepare_ncz_region(reader, ncz_base, ncz_size)?;
+    let prepared = prepare_ncz_region_with_cancel(reader, ncz_base, ncz_size, cancel)?;
     restore_prepared_ncz_region(reader, prepared, out, cancel, progress)
 }
 
@@ -485,6 +501,7 @@ where
         !cancel.load(Ordering::Relaxed),
         "NCZ reconstruction cancelled"
     );
+    let mut out = CancelIo::new(out, cancel);
     out.write_all(&header.original)?;
 
     let mut processed = 0u64;
@@ -569,7 +586,7 @@ where
                 slot.raw = slot.encoded_len == expected;
             }
             read_decode_payload(
-                &mut CancelRead { reader, cancel },
+                &mut CancelIo::new(reader, cancel),
                 &mut batch.encoded,
                 extent,
             )?;
@@ -746,10 +763,7 @@ where
         }
         reader.seek(SeekFrom::Start(ncz_base + header.compressed_offset))?;
         let limited = reader.take(ncz_size - header.compressed_offset);
-        let mut decoder = zstd::stream::read::Decoder::new(CancelRead {
-            reader: limited,
-            cancel,
-        })?;
+        let mut decoder = zstd::stream::read::Decoder::new(CancelIo::new(limited, cancel))?;
         let scratch = stream_decode_chunk(body_expected, available_memory_bytes());
         let mut buffer = try_zeroed::<u8>(scratch)?;
         loop {
@@ -854,7 +868,7 @@ fn parse_region_header<R: Read + Seek>(
         bail!("NCZ가 너무 짧습니다");
     }
     reader.seek(SeekFrom::Start(base))?;
-    let mut original = vec![0u8; NCZ_HEADER_SIZE];
+    let mut original = try_zeroed::<u8>(NCZ_HEADER_SIZE)?;
     reader.read_exact(&mut original)?;
     let mut magic = [0u8; 8];
     reader.read_exact(&mut magic)?;
@@ -874,35 +888,40 @@ fn parse_region_header<R: Read + Seek>(
             .is_some_and(|end| end <= size),
         "NCZ section table exceeds the current archive entry"
     );
-    let mut sections = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        // A complete fixed-size section record requires one bounded read,
-        // even for callers backed directly by File rather than BufReader.
-        let mut row = [0u8; 64];
-        reader.read_exact(&mut row)?;
-        let offset = LittleEndian::read_i64(&row[0..8]);
-        let section_size = LittleEndian::read_i64(&row[8..16]);
-        let crypto_type = LittleEndian::read_i64(&row[16..24]);
-        if offset < 0 || section_size <= 0 {
-            bail!("비정상 NCZ section 범위");
+    let mut sections = Vec::new();
+    sections.try_reserve_exact(count as usize)?;
+    // Batch up to 64 records per read, keeping scratch bounded to 4 KiB.
+    let mut rows = [0u8; 64 * 64];
+    let mut remaining = count as usize;
+    while remaining > 0 {
+        let batch = remaining.min(64);
+        reader.read_exact(&mut rows[..batch * 64])?;
+        for row in rows[..batch * 64].as_chunks::<64>().0 {
+            let offset = LittleEndian::read_i64(&row[0..8]);
+            let section_size = LittleEndian::read_i64(&row[8..16]);
+            let crypto_type = LittleEndian::read_i64(&row[16..24]);
+            if offset < 0 || section_size <= 0 {
+                bail!("비정상 NCZ section 범위");
+            }
+            let mut key = [0u8; 16];
+            let mut counter = [0u8; 16];
+            key.copy_from_slice(&row[32..48]);
+            counter.copy_from_slice(&row[48..64]);
+            sections.push(NczSection {
+                offset: offset as u64,
+                size: section_size as u64,
+                crypto_type,
+                crypto_key: key,
+                crypto_counter: counter,
+            });
         }
-        let mut key = [0u8; 16];
-        let mut counter = [0u8; 16];
-        key.copy_from_slice(&row[32..48]);
-        counter.copy_from_slice(&row[48..64]);
-        sections.push(NczSection {
-            offset: offset as u64,
-            size: section_size as u64,
-            crypto_type,
-            crypto_key: key,
-            crypto_counter: counter,
-        });
+        remaining -= batch;
     }
 
     normalize_legacy_read_sections(&mut sections)?;
     let body_size = validated_ncz_body_size(&sections)?;
     let after_sections = reader.stream_position()?;
-    if after_sections < base || after_sections - base + 8 > size {
+    if after_sections.checked_sub(base) != Some(section_table_end) {
         bail!("NCZ section table이 엔트리 범위를 벗어납니다");
     }
     let mut next = [0u8; 8];
@@ -946,7 +965,10 @@ fn parse_region_header<R: Read + Seek>(
         for window in compressed_sizes.chunks_mut(16 * 1024) {
             reader.read_u32_into::<LittleEndian>(window)?;
         }
-        let compressed_offset = reader.stream_position()? - base;
+        let compressed_offset = reader
+            .stream_position()?
+            .checked_sub(base)
+            .context("NCZ compressed offset before archive entry")?;
         if compressed_offset >= size {
             bail!("NCZBLOCK 데이터가 없습니다");
         }
@@ -1104,7 +1126,11 @@ pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
             .all(|h| h.len() == crate::formats::nca::NCA_XTS_HEADER_SIZE),
         "Invalid hash-only header size"
     );
-    let header = parse_region_header(encoded, encoded_base, encoded_size)?;
+    let header = parse_region_header(
+        &mut CancelIo::new(&mut *encoded, cancel),
+        encoded_base,
+        encoded_size,
+    )?;
     ensure!(
         (NCZ_HEADER_SIZE as u64).checked_add(validated_ncz_body_size(&header.sections)?)
             == Some(decoded_size),
@@ -1317,8 +1343,10 @@ fn stream_worker_plan(
         && requested >= 3;
     // Highest-level ordinary streams are serial by default. A large
     // level22 body can amortize two MT contexts, but only with substantial
-    // memory headroom. Preserve the ordinary 32 MiB job geometry and
-    // default compression search parameters. Do not change level20/21.
+    // memory headroom. Bound its MT job and overlap to 16 MiB so an
+    // aborted encoder has less queued work to drain. Keep the requested
+    // level and window; the shorter overlap can trade ratio for latency.
+    // Do not change level20/21 or the Long geometry.
     // The level22 LDM experiment below needs a separate, larger budget.
     let highest = !long_mode
         && level == 22
@@ -1369,6 +1397,8 @@ fn stream_worker_plan(
     let workers = requested.clamp(1, limit).min((budget / estimate).max(1));
     let job = if highest_long {
         Some((64 * MIB) as u32)
+    } else if highest {
+        Some((16 * MIB) as u32)
     } else if long_mode {
         None
     } else {
@@ -1475,51 +1505,15 @@ fn stream_decode_chunk(body_expected: u64, available: usize) -> usize {
     body_expected.saturating_add(1).clamp(1, budget as u64) as usize
 }
 
-/// Check cancellation even while a stream decoder is filling its input.
-/// Use a non-Interrupted error to prevent read_exact retry loops.
-struct CancelRead<'a, R> {
-    reader: R,
-    cancel: &'a AtomicBool,
-}
-impl<R: Read> Read for CancelRead<'_, R> {
-    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(std::io::Error::other("NCZ reconstruction cancelled"));
-        }
-        self.reader.read(bytes)
-    }
-}
-
 /// A short-read source may perform many reads to fill a codec chunk.
 /// Do not let read_exact silently continue after a cancellation, or retry
 /// Interrupted indefinitely. Preserve the codec chunk and frame geometry.
 fn read_encode_chunk<R: Read>(reader: &mut R, bytes: &mut [u8], cancel: &AtomicBool) -> Result<()> {
-    CancelRead { reader, cancel }
+    CancelIo::new(reader, cancel)
         .read_exact(bytes)
         .context("NCZ compression input read failed")?;
     ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
     Ok(())
-}
-
-/// Also check cancellation during encoder output and finish. Use a
-/// non-Interrupted error to prevent write_all retry loops.
-struct CancelWrite<'a, W> {
-    out: &'a mut W,
-    cancel: &'a AtomicBool,
-}
-impl<W: Write> Write for CancelWrite<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(std::io::Error::other("NCZ compression cancelled"));
-        }
-        self.out.write(bytes)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(std::io::Error::other("NCZ compression cancelled"));
-        }
-        self.out.flush()
-    }
 }
 
 fn write_stream_body<R, W, F>(
@@ -1542,7 +1536,7 @@ where
     F: FnMut(u64, u64),
 {
     reader.seek(SeekFrom::Start(nca_base + NCZ_HEADER_SIZE as u64))?;
-    let mut encoder = zstd::stream::write::Encoder::new(CancelWrite { out, cancel }, level)?;
+    let mut encoder = zstd::stream::write::Encoder::new(CancelIo::new(out, cancel), level)?;
     encoder.set_pledged_src_size(Some(body_total))?;
     // Keep the established streaming format (unknown content-size flag).
     encoder.include_contentsize(false)?;
@@ -1565,6 +1559,13 @@ where
         encoder.multithread(workers)?;
         if let Some(job_bytes) = job_bytes {
             encoder.set_parameter(zstd::zstd_safe::CParameter::JobSize(job_bytes))?;
+        }
+        if level == 22 && !long_mode {
+            // Level 22's btultra2 default overlap is the full 32 MiB
+            // window. Zstd would otherwise silently enlarge a 16 MiB
+            // job back to that overlap size. The half-window overlap
+            // is limited to this verified ordinary MT policy.
+            encoder.set_parameter(CParameter::OverlapSizeLog(8))?;
         }
     }
     if std::env::var_os("NSRP_STAGE14_PROFILE").is_some() {
@@ -1651,6 +1652,7 @@ where
     ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
     let size = usize::try_from(body_total)?;
     ensure!((1..=MIB).contains(&size), "Invalid single-block NCZ body");
+    let mut out = CancelIo::new(out, cancel);
     let mut plain = try_zeroed::<u8>(size)?;
     reader.seek(SeekFrom::Start(nca_base + NCZ_HEADER_SIZE as u64))?;
     read_encode_chunk(reader, &mut plain, cancel)?;
@@ -1723,9 +1725,12 @@ where
             calculate_plaintext_digest,
         );
     }
+    // Cover header, payload and table backpatch I/O, including retry
+    // loops inside write_all and seek/stream_position after cancellation.
+    let mut out = CancelIo::new(out, cancel);
     out.write_all(BLOCK_MAGIC)?;
     let header_pos = out.stream_position()?;
-    write_zero_placeholder(out, 16 + block_count * 4, cancel)?;
+    write_zero_placeholder(&mut out, 16 + block_count * 4, cancel)?;
 
     reader.seek(SeekFrom::Start(nca_base + NCZ_HEADER_SIZE as u64))?;
     // Budget for both payload buffers and retained Zstd contexts even if
@@ -2007,7 +2012,7 @@ where
     out.write_all(&[2, 2, 0, EXP])?;
     out.write_i32::<LittleEndian>(block_count as i32)?;
     out.write_i64::<LittleEndian>(body_total as i64)?;
-    write_block_sizes(out, &compressed_sizes, cancel)?;
+    write_block_sizes(&mut out, &compressed_sizes, cancel)?;
     out.seek(SeekFrom::Start(eof))?;
     ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
     Ok(hasher.map(|hash| hash.finalize().into()))
@@ -2090,7 +2095,7 @@ mod stage14_tests {
         );
         assert_eq!(
             stream_worker_plan(22, 12, false, body, enough),
-            (2, Some(32 * MIB as u32))
+            (2, Some(16 * MIB as u32))
         );
         assert_eq!(stream_worker_plan(3, 12, true, body, enough), (2, None));
         assert_eq!(
@@ -2131,7 +2136,7 @@ mod stage14_tests {
         assert_eq!(stream_worker_plan(18, 8, true, large, ample), (0, None));
         assert_eq!(
             stream_worker_plan(22, 8, false, large, ample),
-            (2, Some(32 * MIB as u32))
+            (2, Some(16 * MIB as u32))
         );
         assert_eq!(
             stream_worker_plan(18, 8, false, large, 128 * MIB),
@@ -2149,7 +2154,7 @@ mod stage14_tests {
         );
         assert_eq!(
             stream_worker_plan(22, 4, false, body, ample),
-            (2, Some(32 * MIB as u32))
+            (2, Some(16 * MIB as u32))
         );
         for (level, threads, long, size, memory) in [
             (22, 1, false, body, ample),
@@ -2399,12 +2404,9 @@ mod stage14_tests {
         assert!(try_zeroed::<u32>(usize::MAX).is_err());
         assert_eq!(try_zeroed::<u8>(3)?, [0, 0, 0]);
         let cancel = AtomicBool::new(true);
-        let mut reader = CancelRead {
-            reader: Cursor::new([1u8, 2]),
-            cancel: &cancel,
-        };
+        let mut reader = CancelIo::new(Cursor::new([1u8, 2]), &cancel);
         assert!(reader.read(&mut [0u8; 1]).is_err());
-        assert_eq!(reader.reader.position(), 0);
+        assert_eq!(reader.get_ref().position(), 0);
         cancel.store(false, Ordering::Relaxed);
         let mut byte = [0u8; 1];
         assert_eq!(reader.read(&mut byte)?, 1);
@@ -2941,6 +2943,91 @@ mod stage14_tests {
                 );
                 assert!(result.is_err());
                 assert_eq!(reader.calls, 1, "block={block}, body={body}, full={full}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage11005_short_block_writes_never_retry_after_cancel() -> Result<()> {
+        struct StopWriter<'a> {
+            cursor: Cursor<Vec<u8>>,
+            cancel: &'a AtomicBool,
+            trigger: u64,
+            interrupted: bool,
+            stopped: bool,
+            calls_after_cancel: usize,
+        }
+        impl Write for StopWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.stopped {
+                    self.calls_after_cancel += 1;
+                } else if self.cursor.position() >= self.trigger && !bytes.is_empty() {
+                    self.stopped = true;
+                    self.cancel.store(true, Ordering::Relaxed);
+                    if self.interrupted {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    return self.cursor.write(&bytes[..1]);
+                }
+                self.cursor.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for StopWriter<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        for body in [4096usize, 2 * MIB + 1] {
+            let nca = vec![0x51; NCZ_HEADER_SIZE + body];
+            let plan = NczPlan {
+                original_bytes: nca[..NCZ_HEADER_SIZE].to_vec(),
+                decrypted_recrypted_header: Vec::new(),
+                section_key: [0; 16],
+                sections: vec![NczSection {
+                    offset: NCZ_HEADER_SIZE as u64,
+                    size: body as u64,
+                    crypto_type: ENC_NONE,
+                    crypto_key: [0; 16],
+                    crypto_counter: [0; 16],
+                }],
+                crypto_spans: Vec::new(),
+                content_type: 0,
+            };
+            let magic = (NCZ_HEADER_SIZE + 16 + 64) as u64;
+            for trigger in [magic, magic + 8] {
+                for interrupted in [false, true] {
+                    let cancel = AtomicBool::new(false);
+                    let mut out = StopWriter {
+                        cursor: Cursor::new(Vec::new()),
+                        cancel: &cancel,
+                        trigger,
+                        interrupted,
+                        stopped: false,
+                        calls_after_cancel: 0,
+                    };
+                    assert!(
+                        write_nca_region_to_ncz_unhashed(
+                            &mut Cursor::new(&nca),
+                            0,
+                            nca.len() as u64,
+                            &plan,
+                            &mut out,
+                            1,
+                            2,
+                            true,
+                            false,
+                            &cancel,
+                            |_, _| {},
+                        )
+                        .is_err()
+                    );
+                    assert!(out.stopped);
+                    assert_eq!(out.calls_after_cancel, 0);
+                }
             }
         }
         Ok(())
@@ -3522,10 +3609,7 @@ mod stage14_tests {
         let mut buffer = Vec::new();
         assert!(
             read_decode_payload(
-                &mut CancelRead {
-                    reader: &mut source,
-                    cancel: &cancel
-                },
+                &mut CancelIo::new(&mut source, &cancel),
                 &mut buffer,
                 8 * MIB
             )
@@ -3711,6 +3795,87 @@ mod stage14_tests {
             .is_err(),
             "truncated NCZBLOCK accepted"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage11002_batched_section_table_and_header_cancellation() -> Result<()> {
+        struct Counted<'a> {
+            inner: Cursor<&'a [u8]>,
+            reads: usize,
+            cancel: &'a AtomicBool,
+            stop_at: Option<u64>,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.stop_at.is_some_and(|at| self.inner.position() >= at) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    return self.inner.read(&mut buf[..1]);
+                }
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let sections: Vec<_> = (0..130u64)
+            .map(|i| NczSection {
+                offset: NCZ_HEADER_SIZE as u64 + i * 16,
+                size: 16,
+                crypto_type: ENC_NONE,
+                crypto_key: [i as u8; 16],
+                crypto_counter: [255 - i as u8; 16],
+            })
+            .collect();
+        let mut reference = Vec::new();
+        reference.extend_from_slice(STREAM_MAGIC);
+        reference.write_i64::<LittleEndian>(sections.len() as i64)?;
+        for section in &sections {
+            reference.write_i64::<LittleEndian>(section.offset as i64)?;
+            reference.write_i64::<LittleEndian>(section.size as i64)?;
+            reference.write_i64::<LittleEndian>(section.crypto_type)?;
+            reference.extend_from_slice(&[0; 8]);
+            reference.extend_from_slice(&section.crypto_key);
+            reference.extend_from_slice(&section.crypto_counter);
+        }
+        let mut encoded_table = Vec::new();
+        write_section_table(&mut encoded_table, &sections)?;
+        assert_eq!(encoded_table, reference);
+        let base = 31u64;
+        let mut bytes = vec![0x42; base as usize + NCZ_HEADER_SIZE];
+        bytes.extend_from_slice(&encoded_table);
+        bytes.extend_from_slice(&zstd::bulk::compress(&vec![0x55; 130 * 16], 1)?);
+        let cancel = AtomicBool::new(false);
+        let size = bytes.len() as u64 - base;
+        let mut reader = Counted {
+            inner: Cursor::new(&bytes),
+            reads: 0,
+            cancel: &cancel,
+            stop_at: None,
+        };
+        let prepared = prepare_ncz_region_with_cancel(&mut reader, base, size, &cancel)?;
+        assert_eq!(prepared.header.sections, sections);
+        assert!(reader.reads < 16, "section reads: {}", reader.reads);
+        let mut reader = Counted {
+            inner: Cursor::new(&bytes),
+            reads: 0,
+            cancel: &cancel,
+            stop_at: Some(base + NCZ_HEADER_SIZE as u64 + 16 + 4096),
+        };
+        let mut output = b"untouched".to_vec();
+        assert!(
+            decompress_ncz_region_to_nca(&mut reader, base, size, &mut output, &cancel, |_, _| {})
+                .is_err()
+        );
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(
+            reader.inner.position(),
+            base + NCZ_HEADER_SIZE as u64 + 16 + 4097
+        );
+        assert_eq!(output, b"untouched");
         Ok(())
     }
 

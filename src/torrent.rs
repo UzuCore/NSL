@@ -1130,17 +1130,31 @@ fn cleanup_with_publication_guards(
     let root_path = root.canonicalize().map_err(|error| error.to_string())?;
     let mut guards = Vec::new();
     for output in publications {
+        let canonical = output
+            .path
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        if canonical.starts_with(&root_path)
+            || !std::fs::symlink_metadata(&output.path)
+                .is_ok_and(|meta| meta.is_file() && ordinary_storage_entry(&meta))
+        {
+            return Err("병합 결과 경로가 안전하지 않아 자동 정리를 보류합니다".into());
+        }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(1);
+            options.share_mode(1).custom_flags(0x0020_0000);
         }
         let guard = options
             .open(&output.path)
             .map_err(|error| format!("병합 결과를 안전하게 열 수 없어 자동 정리 보류: {error}"))?;
         let meta = guard.metadata().map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        if cleanup_handle_path(&guard)? != canonical {
+            return Err("병합 결과 경로가 열기 중 변경되었습니다".into());
+        }
         if !meta.is_file()
             || !ordinary_storage_entry(&meta)
             || meta.len() != output.size
@@ -1168,17 +1182,18 @@ fn delete_completed_batch_download(
     if inputs.is_empty() || !is_restorable_folder(&owned.folder, default_folder) {
         return Err("자동 정리 대상 경로가 안전하지 않습니다".into());
     }
-    let mut expected = HashSet::new();
+    let owned_paths: HashSet<&Path> = owned.files.iter().map(PathBuf::as_path).collect();
+    let mut expected = HashMap::with_capacity(inputs.len());
     for input in inputs {
         let relative = input
             .path
             .strip_prefix(&owned.folder)
             .map_err(|_| "병합 입력이 다운로드 전용 폴더 밖에 있습니다".to_owned())?;
-        if !expected.insert(relative.to_path_buf()) || input.size == 0 {
+        if expected.insert(relative, input).is_some() || input.size == 0 {
             return Err("자동 정리 대상 파일 목록이 올바르지 않습니다".into());
         }
         if let Some(path) = detached_owned_file(&owned.folder, relative)? {
-            if !owned.files.iter().any(|file| file == relative) {
+            if !owned_paths.contains(relative) {
                 return Err("병합 입력의 다운로드 소유 기록이 없습니다".into());
             }
             let meta = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
@@ -1193,13 +1208,137 @@ fn delete_completed_batch_download(
     }
     // Do not remove additional selected members that were not used by a
     // published batch job. Missing inputs are fine after interrupted cleanup.
-    if owned.files.iter().any(|file| !expected.contains(file)) {
+    if owned
+        .files
+        .iter()
+        .any(|file| !expected.contains_key(file.as_path()))
+    {
         return Err("아직 병합하지 않은 다운로드 파일이 있어 자동 정리를 보류합니다".into());
     }
-    delete_detached_download(owned, default_folder)
+    delete_detached_download_inner(owned, default_folder, Some(&expected))?;
+    // A file that appeared again or is still delete-pending must not receive
+    // a successful journal acknowledgement. Retry without touching it.
+    for input in inputs {
+        match std::fs::symlink_metadata(&input.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("자동 정리 후 모든 다운로드 파일의 삭제를 확인하지 못했습니다".into()),
+        }
+    }
+    Ok(())
 }
 
 fn delete_detached_download(owned: &DetachedDownload, default_folder: &Path) -> Result<(), String> {
+    delete_detached_download_inner(owned, default_folder, None)
+}
+
+/// Resolve the opened object rather than trusting a second pathname lookup.
+#[cfg(windows)]
+fn cleanup_handle_path(file: &std::fs::File) -> Result<PathBuf, String> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFinalPathNameByHandleW, GETFINALPATHNAMEBYHANDLE_FLAGS},
+    };
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle remains valid and the buffer is writable.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                HANDLE(file.as_raw_handle()),
+                &mut buf,
+                GETFINALPATHNAMEBYHANDLE_FLAGS(0),
+            )
+        } as usize;
+        if len == 0 {
+            return Err(format!(
+                "열린 파일 경로 확인 실패: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if len < buf.len() {
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])));
+        }
+        if len >= 32768 {
+            return Err("열린 파일 경로가 너무 깁니다".into());
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+fn cleanup_stamp_matches(meta: &std::fs::Metadata, input: &BatchCleanupFile) -> bool {
+    meta.is_file()
+        && ordinary_storage_entry(meta)
+        && meta.len() == input.size
+        && meta.modified().ok() == Some(input.modified)
+}
+
+/// Acquire every delete handle before changing any payload. The Windows
+/// share mode denies writes and renames until deletion of the exact opened
+/// object. A partial OS failure is still recoverable from the batch journal.
+#[cfg(windows)]
+fn prepare_verified_batch_delete(
+    path: &Path,
+    canonical: &Path,
+    input: &BatchCleanupFile,
+) -> Result<std::fs::File, String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x0001_0000 | 0x80) // DELETE | FILE_READ_ATTRIBUTES
+        .share_mode(1) // FILE_SHARE_READ only
+        .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+        .open(path)
+        .map_err(|error| format!("다운로드 파일 잠금 또는 삭제 권한 문제: {error}"))?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    if !cleanup_stamp_matches(&meta, input)
+        || meta.permissions().readonly()
+        || cleanup_handle_path(&file)? != canonical
+    {
+        return Err("검증 이후 다운로드 파일이 변경되었거나 읽기 전용입니다".into());
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns the handle; info is a writable initialized structure.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|error| error.to_string())?;
+    if info.nNumberOfLinks != 1 {
+        return Err("하드링크로 공유된 파일은 자동 삭제하지 않습니다".into());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn delete_verified_batch_handle(file: std::fs::File) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+        },
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the open handle has DELETE access and the input is the correct
+    // FILE_DISPOSITION_INFO structure with its exact byte length.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(|error| format!("검증된 다운로드 파일 삭제 실패: {error}"))?;
+    drop(file);
+    Ok(())
+}
+
+fn delete_detached_download_inner(
+    owned: &DetachedDownload,
+    default_folder: &Path,
+    expected: Option<&HashMap<&Path, &BatchCleanupFile>>,
+) -> Result<(), String> {
     if !is_restorable_folder(&owned.folder, default_folder) {
         return Err("다운로드 삭제 경로가 안전하지 않습니다".into());
     }
@@ -1215,16 +1354,36 @@ fn delete_detached_download(owned: &DetachedDownload, default_folder: &Path) -> 
         return Err("인계 이후 다운로드 폴더가 변경되어 삭제를 중단했습니다".into());
     }
     let mut existing = Vec::new();
+    #[cfg(windows)]
+    let mut verified_handles = Vec::new();
     for relative in &owned.files {
         if let Some(path) = detached_owned_file(&owned.folder, relative)? {
-            if !path
-                .canonicalize()
-                .is_ok_and(|actual| actual.starts_with(&folder))
-            {
+            let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+            if !canonical.starts_with(&folder) {
                 return Err("다운로드 파일이 전용 폴더 밖을 가리킵니다".into());
+            }
+            if let Some(expected) = expected {
+                let input = expected
+                    .get(relative.as_path())
+                    .ok_or_else(|| "자동 삭제 소유 기록이 없습니다".to_owned())?;
+                #[cfg(windows)]
+                {
+                    verified_handles.push(prepare_verified_batch_delete(&path, &canonical, input)?);
+                    continue;
+                }
+                #[cfg(not(windows))]
+                if !std::fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| cleanup_stamp_matches(&meta, input))
+                {
+                    return Err("검증 이후 다운로드 파일이 변경되었습니다".into());
+                }
             }
             existing.push(path);
         }
+    }
+    #[cfg(windows)]
+    for handle in verified_handles {
+        delete_verified_batch_handle(handle)?;
     }
     preflight_file_deletion(&existing)?;
     for path in existing {
@@ -2419,6 +2578,71 @@ mod tests {
         assert!(!input.exists());
         assert_eq!(std::fs::read(&other)?, b"other");
         assert_eq!(std::fs::read(&output)?, b"merged");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage702_verified_cleanup_locks_all_siblings_and_preserves_hardlinks() -> anyhow::Result<()>
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("downloads");
+        let folder = root.join("batch");
+        std::fs::create_dir_all(&folder)?;
+        let a = folder.join("one.nsp");
+        let b = folder.join("two.nsp");
+        let sentinel = folder.join("user.txt");
+        let published = temp.path().join("merged.nsz");
+        let linked = temp.path().join("original.nsp");
+        for path in [&a, &b, &sentinel, &published] {
+            std::fs::write(path, b"unchanged")?;
+        }
+        let stamp = |path: &Path| -> anyhow::Result<BatchCleanupFile> {
+            let meta = std::fs::metadata(path)?;
+            Ok(BatchCleanupFile {
+                path: path.to_owned(),
+                size: meta.len(),
+                modified: meta.modified()?,
+            })
+        };
+        let inputs = [stamp(&a)?, stamp(&b)?];
+        let outputs = [stamp(&published)?];
+        let owned = DetachedDownload {
+            folder: folder.clone(),
+            canonical_folder: folder.canonicalize()?,
+            files: vec![PathBuf::from("one.nsp"), PathBuf::from("two.nsp")],
+        };
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&b)?;
+        assert!(cleanup_with_publication_guards(&owned, &root, &inputs, &outputs).is_err());
+        assert!(
+            a.is_file() && b.is_file(),
+            "locked sibling must prevent all deletion"
+        );
+        drop(lock);
+        std::fs::hard_link(&b, &linked)?;
+        assert!(cleanup_with_publication_guards(&owned, &root, &inputs, &outputs).is_err());
+        assert!(
+            a.is_file() && b.is_file() && linked.is_file(),
+            "shared input must preserve all files"
+        );
+        std::fs::remove_file(&linked)?;
+        let guard = prepare_verified_batch_delete(&a, &a.canonicalize()?, &inputs[0])
+            .map_err(anyhow::Error::msg)?;
+        assert!(std::fs::OpenOptions::new().write(true).open(&a).is_err());
+        assert!(std::fs::rename(&a, folder.join("replaced.nsp")).is_err());
+        delete_verified_batch_handle(guard).map_err(anyhow::Error::msg)?;
+        assert!(!a.exists());
+        // Simulate interruption after one successful delete: the remaining
+        // exact owned sibling is safe to clean on retry.
+        cleanup_with_publication_guards(&owned, &root, &inputs, &outputs)
+            .map_err(anyhow::Error::msg)?;
+        assert!(!b.exists());
+        assert_eq!(std::fs::read(&sentinel)?, b"unchanged");
+        assert_eq!(std::fs::read(&published)?, b"unchanged");
         Ok(())
     }
 

@@ -418,6 +418,7 @@ impl NslApp {
                         "병합 결과 {n}개 반영 · 보류 {scan_errors}개{}",
                         if cancelled { " · 취소됨" } else { "" }
                     );
+                    self.batch_cleanup_pending |= !cancelled;
                     self.start_reload();
                 }
                 Ok((n, removed, cancelled, scan_errors)) => {
@@ -429,6 +430,7 @@ impl NslApp {
                     };
                     // Remember the scan schema that produced these records so the
                     // forced re-analysis happens only once.
+                    self.batch_cleanup_pending |= !cancelled;
                     if !cancelled && scan_errors == 0 {
                         self.config.settings.insert(
                             "scan_schema".into(),
@@ -649,6 +651,8 @@ impl NslApp {
                         } => {
                             if action == "remove" {
                                 self.finish_batch_download_removal(&key, result.is_ok());
+                            } else if action == "cleanup" {
+                                self.finish_completed_batch_cleanup(&key, result.is_ok());
                             }
                             if let Err(error) = result {
                                 if action == "retry" && error.contains("이미 복구 중") {
@@ -662,6 +666,7 @@ impl NslApp {
                                     "retry" => "재시도",
                                     "remove" => "삭제",
                                     "handoff" => "병합 인계",
+                                    "cleanup" => "자동 정리",
                                     _ => action,
                                 };
                                 self.status = format!("다운로드 {action_name} 실패: {error}");
@@ -709,6 +714,21 @@ impl NslApp {
         }
         self.poll_missing_update_audit(ctx);
         self.poll_batch_rescan(ctx);
+        if self.batch_cleanup_pending {
+            if self.scan_result.is_none()
+                && !self.batch_journal_dirty
+                && self.local_merge_group.is_none()
+            {
+                self.batch_cleanup_pending = false;
+                self.cleanup_published_batch_downloads();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        // Detached cleanup has no active transfer row to keep polling.
+        if !self.pending_download_removals.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
         let update_check_done = poll_background(&self.update_check_result, "update check");
         if let Some(done) = update_check_done {
             self.update_check_result = None;

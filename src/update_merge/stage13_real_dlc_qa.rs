@@ -524,6 +524,7 @@ fn stage26_real_two_dlc_batch_cancel_restart_and_cleanup() -> Result<()> {
                 original_size: game_size,
                 transfer_finished: true,
                 download_dismissed: false,
+                download_modified: None,
                 recovering_since: None,
                 status: UpdateBatchJobStatus::Queued,
                 verifying: None,

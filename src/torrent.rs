@@ -234,6 +234,20 @@ pub enum EngineCommand {
     Cancel(String, bool),
     /// Release a verified completed batch transfer without deleting data.
     Handoff(String, PathBuf),
+    /// Remove only fully published batch inputs from a detached transfer.
+    CleanupBatch(
+        String,
+        PathBuf,
+        Vec<BatchCleanupFile>,
+        Vec<BatchCleanupFile>,
+    ),
+}
+
+#[derive(Clone)]
+pub(crate) struct BatchCleanupFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: std::time::SystemTime,
 }
 
 pub struct TorrentJob {
@@ -611,6 +625,32 @@ fn spawn_engine(
                                 });
                             }
                             Some(EngineNotice::Command { key, action: "handoff", result })
+                        }
+                        EngineCommand::CleanupBatch(key, folder, files, publications) => {
+                            let _guard = mutation_gate.lock().await;
+                            let active = handles.lock().map_or(true, |map| map.values().any(|handle| handle.output_folder() == folder));
+                            let detached = handoffs.lock().ok().and_then(|map| match map.get(&key) {
+                                Some(HandoffState::Detached(owned)) if owned.folder == folder => Some(owned.clone()),
+                                _ => None,
+                            });
+                            let result = if active {
+                                Err("아직 등록된 다운로드 세션이 있어 자동 정리를 보류합니다".into())
+                            } else if let Some(owned) = detached {
+                                let mut result = cleanup_with_publication_guards(&owned, &default_folder_for_commands, &files, &publications);
+                                for _ in 0..2 {
+                                    if result.is_ok() { break; }
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    result = cleanup_with_publication_guards(&owned, &default_folder_for_commands, &files, &publications);
+                                }
+                                result
+                            } else {
+                                Err("자동 정리 대상 다운로드의 소유 기록이 없습니다".into())
+                            };
+                            if result.is_ok() {
+                                if let Ok(mut map) = handoffs.lock() { map.remove(&key); }
+                                if let Ok(mut map) = progress.lock() { map.remove(&key); }
+                            }
+                            Some(EngineNotice::Command { key, action: "cleanup", result })
                         }
                         EngineCommand::Cancel(key, delete_files) => {
                             let reservation = handles
@@ -1078,6 +1118,87 @@ fn completed_handoff_paths(
     })
 }
 
+fn cleanup_with_publication_guards(
+    owned: &DetachedDownload,
+    root: &Path,
+    inputs: &[BatchCleanupFile],
+    publications: &[BatchCleanupFile],
+) -> Result<(), String> {
+    if publications.is_empty() {
+        return Err("검증된 병합 결과가 없습니다".into());
+    }
+    let root_path = root.canonicalize().map_err(|error| error.to_string())?;
+    let mut guards = Vec::new();
+    for output in publications {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1);
+        }
+        let guard = options
+            .open(&output.path)
+            .map_err(|error| format!("병합 결과를 안전하게 열 수 없어 자동 정리 보류: {error}"))?;
+        let meta = guard.metadata().map_err(|error| error.to_string())?;
+        if !meta.is_file()
+            || !ordinary_storage_entry(&meta)
+            || meta.len() != output.size
+            || meta.modified().ok() != Some(output.modified)
+            || !output
+                .path
+                .canonicalize()
+                .is_ok_and(|path| !path.starts_with(&root_path))
+        {
+            return Err("DB 반영 이후 병합 결과가 변경되어 자동 정리를 보류합니다".into());
+        }
+        guards.push(guard);
+    }
+    // Keep every verified publication open for the duration of deletion.
+    let result = delete_completed_batch_download(owned, root, inputs);
+    drop(guards);
+    result
+}
+
+fn delete_completed_batch_download(
+    owned: &DetachedDownload,
+    default_folder: &Path,
+    inputs: &[BatchCleanupFile],
+) -> Result<(), String> {
+    if inputs.is_empty() || !is_restorable_folder(&owned.folder, default_folder) {
+        return Err("자동 정리 대상 경로가 안전하지 않습니다".into());
+    }
+    let mut expected = HashSet::new();
+    for input in inputs {
+        let relative = input
+            .path
+            .strip_prefix(&owned.folder)
+            .map_err(|_| "병합 입력이 다운로드 전용 폴더 밖에 있습니다".to_owned())?;
+        if !expected.insert(relative.to_path_buf()) || input.size == 0 {
+            return Err("자동 정리 대상 파일 목록이 올바르지 않습니다".into());
+        }
+        if let Some(path) = detached_owned_file(&owned.folder, relative)? {
+            if !owned.files.iter().any(|file| file == relative) {
+                return Err("병합 입력의 다운로드 소유 기록이 없습니다".into());
+            }
+            let meta = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+            if !meta.is_file()
+                || !ordinary_storage_entry(&meta)
+                || meta.len() != input.size
+                || meta.modified().ok() != Some(input.modified)
+            {
+                return Err("병합 이후 다운로드 파일이 변경되어 자동 삭제하지 않습니다".into());
+            }
+        }
+    }
+    // Do not remove additional selected members that were not used by a
+    // published batch job. Missing inputs are fine after interrupted cleanup.
+    if owned.files.iter().any(|file| !expected.contains(file)) {
+        return Err("아직 병합하지 않은 다운로드 파일이 있어 자동 정리를 보류합니다".into());
+    }
+    delete_detached_download(owned, default_folder)
+}
+
 fn delete_detached_download(owned: &DetachedDownload, default_folder: &Path) -> Result<(), String> {
     if !is_restorable_folder(&owned.folder, default_folder) {
         return Err("다운로드 삭제 경로가 안전하지 않습니다".into());
@@ -1111,6 +1232,28 @@ fn delete_detached_download(owned: &DetachedDownload, default_folder: &Path) -> 
             if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!("인계 완료 다운로드 파일 삭제 실패: {error}"));
             }
+        }
+    }
+    // Prune only empty directories on paths belonging to this transfer.
+    // Unselected files, sibling downloads, and user-created files survive.
+    let mut parents = HashSet::new();
+    for relative in &owned.files {
+        let mut parent = relative.parent();
+        while let Some(path) = parent.filter(|path| !path.as_os_str().is_empty()) {
+            parents.insert(owned.folder.join(path));
+            parent = path.parent();
+        }
+    }
+    let mut parents = parents.into_iter().collect::<Vec<_>>();
+    parents.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for parent in parents {
+        if std::fs::symlink_metadata(&parent)
+            .is_ok_and(|meta| meta.is_dir() && ordinary_storage_entry(&meta))
+            && parent
+                .canonicalize()
+                .is_ok_and(|actual| actual.starts_with(&folder))
+        {
+            let _ = std::fs::remove_dir(&parent);
         }
     }
     // Never recursively delete a folder that might also contain user files.
@@ -2039,6 +2182,42 @@ impl TorrentEngine {
         })
     }
 
+    /// Queue cleanup only for a uniquely identified detached download row.
+    /// None means no owner is available; the caller must not delete files.
+    pub(crate) fn request_batch_cleanup(
+        &self,
+        folder: &Path,
+        inputs: Vec<BatchCleanupFile>,
+        publications: Vec<BatchCleanupFile>,
+    ) -> Result<Option<String>, String> {
+        if self.has_registered_folder(folder) {
+            return Ok(None);
+        }
+        let states = self
+            .handoffs
+            .lock()
+            .map_err(|_| "다운로드 소유 기록 잠금 실패".to_owned())?;
+        let mut keys = states.iter().filter_map(|(key, state)| match state {
+            HandoffState::Detached(owned) if owned.folder == folder => Some(key.clone()),
+            _ => None,
+        });
+        let Some(key) = keys.next() else {
+            return Ok(None);
+        };
+        if keys.next().is_some() {
+            return Err("중복 다운로드 소유 기록으로 자동 정리를 보류합니다".into());
+        }
+        self.command_tx
+            .send(EngineCommand::CleanupBatch(
+                key.clone(),
+                folder.to_path_buf(),
+                inputs,
+                publications,
+            ))
+            .map_err(|_| "토렌트 엔진이 종료되어 자동 정리를 보류합니다".to_owned())?;
+        Ok(Some(key))
+    }
+
     /// Rebuild completed history from the batch journal without re-registering
     /// the torrent or reopening its writable storage on restart.
     pub(crate) fn restore_detached_history(
@@ -2185,6 +2364,63 @@ impl TorrentEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage701_cleanup_checks_ownership_and_unchanged_publication() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("downloads");
+        let folder = root.join("batch-safe");
+        std::fs::create_dir_all(&folder)?;
+        let input = folder.join("patch.nsp");
+        let other = folder.join("other.nsp");
+        let output = temp.path().join("merged.nsz");
+        std::fs::write(&input, b"patch")?;
+        std::fs::write(&other, b"other")?;
+        std::fs::write(&output, b"merged")?;
+        let stamp = |path: &Path| -> anyhow::Result<BatchCleanupFile> {
+            let meta = std::fs::metadata(path)?;
+            Ok(BatchCleanupFile {
+                path: path.to_path_buf(),
+                size: meta.len(),
+                modified: meta.modified()?,
+            })
+        };
+        let mut owned = DetachedDownload {
+            folder: folder.clone(),
+            canonical_folder: folder.canonicalize()?,
+            files: vec![PathBuf::from("patch.nsp"), PathBuf::from("other.nsp")],
+        };
+        let inputs = vec![stamp(&input)?];
+        let outputs = vec![stamp(&output)?];
+        assert!(cleanup_with_publication_guards(&owned, &root, &inputs, &outputs).is_err());
+        assert!(input.exists() && other.exists());
+        owned.files.pop();
+        let mut wrong = outputs.clone();
+        wrong[0].size += 1;
+        assert!(cleanup_with_publication_guards(&owned, &root, &inputs, &wrong).is_err());
+        assert!(input.exists());
+        let mut wrong = inputs.clone();
+        wrong[0].modified += Duration::from_secs(1);
+        assert!(cleanup_with_publication_guards(&owned, &root, &wrong, &outputs).is_err());
+        assert!(input.exists());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let guard = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&input)?;
+            assert!(cleanup_with_publication_guards(&owned, &root, &inputs, &outputs).is_err());
+            assert!(input.exists());
+            drop(guard);
+        }
+        cleanup_with_publication_guards(&owned, &root, &inputs, &outputs)
+            .map_err(anyhow::Error::msg)?;
+        assert!(!input.exists());
+        assert_eq!(std::fs::read(&other)?, b"other");
+        assert_eq!(std::fs::read(&output)?, b"merged");
+        Ok(())
+    }
 
     #[test]
     fn progress_defaults_are_sane() {

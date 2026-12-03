@@ -844,6 +844,7 @@ fn two_missing_dlcs_reuse_one_catalog_torrent_preview() {
             original_size: 500,
             transfer_finished: false,
             download_dismissed: false,
+            download_modified: None,
             recovering_since: None,
             status: update_batch::UpdateBatchJobStatus::Queued,
             verifying: None,
@@ -1080,6 +1081,7 @@ fn dlc_merges_wait_for_prior_package_and_use_latest_published_result() {
         original_size: 100,
         transfer_finished: true,
         download_dismissed: false,
+        download_modified: None,
         recovering_since: None,
         status: update_batch::UpdateBatchJobStatus::Queued,
         verifying: None,
@@ -1144,6 +1146,7 @@ fn stage26_three_thousand_dlc_predecessors_are_linear_and_fail_closed() {
             original_size: 200,
             transfer_finished: true,
             download_dismissed: false,
+            download_modified: None,
             recovering_since: None,
             status: if i < 1500 {
                 update_batch::UpdateBatchJobStatus::Merged(
@@ -1247,6 +1250,7 @@ fn restored_grouped_dlcs_reconnect_by_folder_and_resume_after_download_error() {
             original_size: 4096,
             transfer_finished: false,
             download_dismissed: false,
+            download_modified: None,
             recovering_since: None,
             status: update_batch::UpdateBatchJobStatus::Failed("peer disconnected".into()),
             verifying: None,
@@ -1392,6 +1396,7 @@ fn stage402_deleted_batch_records_are_queueable_again_without_losing_siblings() 
             original_size: 8,
             transfer_finished: true,
             download_dismissed: false,
+            download_modified: None,
             recovering_since: None,
             status,
             verifying: None,
@@ -1448,6 +1453,162 @@ fn stage402_deleted_batch_records_are_queueable_again_without_losing_siblings() 
 }
 
 #[test]
+fn stage701_auto_cleanup_requires_every_dlc_publication_and_current_index() -> anyhow::Result<()> {
+    use update_batch::{UpdateBatchJob, UpdateBatchJobStatus as Status};
+    let (mut app, _dir) = seeded_app();
+    let ctx = run_app_ticks(&mut app, 2);
+    wait_for_rows(&mut app, &ctx);
+    let mut game = app.rows.iter().find(|row| row.has_base).unwrap().clone();
+    let base = u64::from_str_radix(&game.title_id, 16)? & !0x1fff;
+    game.missing_dlcs = (1..=2)
+        .map(|n| (format!("{:016X}", base | (0x1000 + n)), format!("DLC {n}")))
+        .collect();
+    let mut batch = update_batch::new_dlc_batch(&[game], &[], "");
+    batch.running = false;
+    assert_eq!(batch.rows.len(), 2);
+    let original = app.base_dir.join("base.nsz");
+    std::fs::write(&original, b"original")?;
+    let folder = app.base_dir.join("downloads").join("batch-auto-cleanup");
+    std::fs::create_dir_all(folder.join("nested"))?;
+    let sentinel = folder.join("user-owned.txt");
+    std::fs::write(&sentinel, b"keep")?;
+    let mut records = Vec::new();
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for (i, row) in batch.rows.iter_mut().enumerate() {
+        row.original_path = original.clone();
+        let input = folder.join("nested").join(format!("dlc-{i}.nsp"));
+        std::fs::write(&input, b"download")?;
+        let output = update_merge::expected_dlc_output(
+            &original,
+            &row.title_id,
+            row.dlc_id.as_deref().unwrap(),
+            0,
+        )?;
+        std::fs::write(&output, b"verified publication")?;
+        let meta = std::fs::metadata(&output)?;
+        records.push(database::FileRecord {
+            path: normalize_scan_path(&output),
+            filename: output.file_name().unwrap().to_string_lossy().into_owned(),
+            size: meta.len() as i64,
+            mtime: Some(
+                meta.modified()?
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs_f64(),
+            ),
+            file_type: "nsz".into(),
+            scan_folder: normalize_scan_path(&app.base_dir),
+            fast_hash: String::new(),
+            nacp_ko: String::new(),
+            nacp_en: String::new(),
+            nacp_ja: String::new(),
+            contents: vec![
+                scanner::Content {
+                    title_id: Some(row.title_id.clone()),
+                    version: 0,
+                    content_type: "base".into(),
+                    source: "header_native".into(),
+                },
+                scanner::Content {
+                    title_id: row.dlc_id.clone(),
+                    version: 0,
+                    content_type: "dlc".into(),
+                    source: "header_native".into(),
+                },
+            ],
+        });
+        row.job = Some(UpdateBatchJob {
+            key: "t700".into(),
+            output: input.clone(),
+            directory: folder.clone(),
+            expected_version: 0,
+            expected_file_size: 8,
+            original_size: 8,
+            transfer_finished: true,
+            download_dismissed: false,
+            download_modified: Some(std::fs::metadata(&input)?.modified()?),
+            recovering_since: None,
+            status: if i == 0 {
+                Status::Merged(output.clone())
+            } else {
+                Status::Failed("retry required".into())
+            },
+            verifying: None,
+            merge_control: None,
+        });
+        inputs.push(input);
+        outputs.push(output);
+    }
+    app.update_batch = Some(batch);
+    assert!(app.persist_batch_jobs());
+    app.restore_detached_download_history();
+    let engine = app.torrent_engine.clone().unwrap();
+    app.db.upsert_files(&records[..1])?;
+    app.cleanup_published_batch_downloads();
+    assert!(app.pending_download_removals.is_empty());
+    assert!(inputs.iter().all(|p| p.is_file()));
+    app.update_batch.as_mut().unwrap().rows[1]
+        .job
+        .as_mut()
+        .unwrap()
+        .status = Status::Merged(outputs[1].clone());
+    assert!(app.persist_batch_jobs());
+    app.cleanup_published_batch_downloads();
+    assert!(
+        app.pending_download_removals.is_empty(),
+        "missing DB publication must block cleanup"
+    );
+    app.db.upsert_files(&records[1..])?;
+    app.batch_journal_dirty = true;
+    app.cleanup_published_batch_downloads();
+    assert!(
+        app.pending_download_removals.is_empty(),
+        "non-durable journal must block cleanup"
+    );
+    assert!(app.persist_batch_jobs());
+    // Exercise recovery of durable provenance, not just in-memory state.
+    app.update_batch = update_manifest::load(&app.base_dir)?;
+    app.cleanup_published_batch_downloads();
+    assert_eq!(app.pending_download_removals.len(), 1);
+    let start = std::time::Instant::now();
+    loop {
+        let (_, notices) = engine.poll();
+        for notice in notices {
+            if let torrent::EngineNotice::Command {
+                key,
+                action: "cleanup",
+                result,
+            } = notice
+            {
+                result.map_err(anyhow::Error::msg)?;
+                app.finish_completed_batch_cleanup(&key, true);
+            }
+        }
+        if app.pending_download_removals.is_empty() {
+            break;
+        }
+        anyhow::ensure!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "cleanup timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(inputs.iter().all(|p| !p.exists()));
+    assert!(!folder.join("nested").exists());
+    assert_eq!(std::fs::read(&sentinel)?, b"keep");
+    assert_eq!(std::fs::read(&original)?, b"original");
+    assert!(outputs.iter().all(|p| p.is_file()));
+    let saved = update_manifest::load(&app.base_dir)?.unwrap();
+    assert!(saved.rows.iter().all(|r| r
+        .job
+        .as_ref()
+        .is_some_and(|j| j.download_dismissed && matches!(j.status, Status::Merged(_)))));
+    app.restore_detached_download_history();
+    assert!(engine.poll().0.is_empty());
+    Ok(())
+}
+
+#[test]
 fn stage210_completed_dlc_chain_preserves_existing_files_and_journal() -> anyhow::Result<()> {
     use update_batch::{UpdateBatchJob, UpdateBatchJobStatus as Status};
     let (mut app, _dir) = seeded_app();
@@ -1493,6 +1654,7 @@ fn stage210_completed_dlc_chain_preserves_existing_files_and_journal() -> anyhow
             original_size: 8,
             transfer_finished: true,
             download_dismissed: false,
+            download_modified: None,
             recovering_since: None,
             status,
             verifying,
@@ -1596,6 +1758,7 @@ fn isolated_real_finished_transfer_restart_runs_native_nsz_merge() -> anyhow::Re
                 original_size: std::fs::metadata(&base)?.len(),
                 transfer_finished: false,
                 download_dismissed: false,
+                download_modified: None,
                 recovering_since: None,
                 status: update_batch::UpdateBatchJobStatus::Queued,
                 verifying: None,
@@ -1714,6 +1877,7 @@ fn restored_batch_rebinds_new_torrent_key_by_output_folder_without_starting_merg
                 original_size: 123456,
                 transfer_finished: false,
                 download_dismissed: false,
+                download_modified: None,
                 recovering_since: None,
                 status: update_batch::UpdateBatchJobStatus::Queued,
                 verifying: None,
@@ -6852,6 +7016,7 @@ fn stage126_real_mixed_completed_jobs_scheduler() -> anyhow::Result<()> {
                 original_size: std::fs::metadata(&original)?.len(),
                 transfer_finished: finished,
                 download_dismissed: false,
+                download_modified: None,
                 recovering_since: None,
                 status: Status::Queued,
                 verifying: None,
@@ -7075,6 +7240,7 @@ fn local_partial_failure_recovery(group_fault: bool) -> anyhow::Result<()> {
             original_size: std::fs::metadata(&original)?.len(),
             transfer_finished: true,
             download_dismissed: false,
+            download_modified: None,
             recovering_since: None,
             status: Status::Queued,
             verifying: None,
@@ -7287,6 +7453,7 @@ fn stage160_real_local_group_single_publication_and_recovery() -> anyhow::Result
             original_size: std::fs::metadata(&original)?.len(),
             transfer_finished: true,
             download_dismissed: false,
+            download_modified: None,
             recovering_since: None,
             status: Status::Queued,
             verifying: None,

@@ -906,6 +906,31 @@ impl Database {
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+    /// Read content metadata only if it belongs to the current physical
+    /// publication. A stale or failed index must never authorize cleanup.
+    pub(crate) fn indexed_contents_at(
+        &self,
+        path: &str,
+        size: i64,
+        mtime: f64,
+    ) -> Result<Vec<crate::scanner::Content>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.title_id,COALESCE(c.version,0),COALESCE(c.content_type,'unknown'),COALESCE(c.source,'none') \
+             FROM game_files f JOIN file_contents c ON f.path=c.path \
+             WHERE f.path=?1 AND f.size=?2 AND f.mtime=?3",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![path, size, mtime], |r| {
+            Ok(crate::scanner::Content {
+                title_id: r.get(0)?,
+                version: r.get(1)?,
+                content_type: r.get(2)?,
+                source: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn known_files(&self) -> Result<HashMap<String, KnownFile>> {
         let conn = self.connect()?;
         let mut stmt = conn

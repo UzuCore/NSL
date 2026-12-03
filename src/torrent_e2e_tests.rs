@@ -1228,12 +1228,60 @@ fn real_patch_loopback_torrent_to_restarted_batch_and_native_merge() -> anyhow::
     );
     println!("STAGE87_TARGETED_DB_INDEX_PASS records=1 unrelated_pruned=0");
     anyhow::ensure!(checksum(&downloaded)? == original_patch_sha);
+    // The worker committed its DB transaction. Exercise the same cleanup
+    // gate invoked by the production frame after successful indexing.
+    app.scan_result = None;
+    app.scan_is_publication_index = false;
+    let download_folder = app.update_batch.as_ref().unwrap().rows[0]
+        .job
+        .as_ref()
+        .unwrap()
+        .directory
+        .clone();
+    app.cleanup_published_batch_downloads();
+    anyhow::ensure!(
+        app.pending_download_removals.len() == 1,
+        "indexed merge did not schedule cleanup"
+    );
+    let cleanup_started = Instant::now();
+    loop {
+        let (_, notices) = engine.poll();
+        for notice in notices {
+            if let EngineNotice::Command {
+                key,
+                action: "cleanup",
+                result,
+            } = notice
+            {
+                result.map_err(anyhow::Error::msg)?;
+                app.finish_completed_batch_cleanup(&key, true);
+            }
+        }
+        if app.pending_download_removals.is_empty() {
+            break;
+        }
+        anyhow::ensure!(
+            cleanup_started.elapsed() < Duration::from_secs(15),
+            "automatic cleanup timed out"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    anyhow::ensure!(
+        !downloaded.exists() && !download_folder.exists(),
+        "downloaded patch or empty directory remained"
+    );
+    anyhow::ensure!(output.is_file());
+    println!(
+        "STAGE701_REAL_TORRENT_MERGE_AUTO_CLEANUP_PASS bytes={}",
+        selected.size
+    );
     anyhow::ensure!(checksum(&game)? == original_base_sha);
     anyhow::ensure!(checksum(&original_patch)? == original_patch_sha);
     anyhow::ensure!(checksum(&original_base)? == original_base_sha);
     let post = crate::update_manifest::load(&app_dir)?.context("Merged journal missing")?;
     anyhow::ensure!(post.rows[0].job.as_ref().is_some_and(|job| {
         job.status == crate::update_batch::UpdateBatchJobStatus::Merged(output.clone())
+            && job.download_dismissed
     }));
     let source_hash = checksum(&output)?;
     println!(

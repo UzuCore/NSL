@@ -89,6 +89,7 @@ impl NslApp {
             batch_index_paths: HashSet::new(),
             batch_journal_dirty: false,
             batch_journal_retry_at: None,
+            batch_cleanup_pending: false,
             local_merge_group: None,
             local_merge_group_excluded: HashSet::new(),
             scan_is_publication_index: false,
@@ -275,6 +276,7 @@ impl NslApp {
                 app.dlc_batch = dlcs;
                 app.reconcile_missing_batch_inputs();
                 app.restore_detached_download_history();
+                app.batch_cleanup_pending = true;
             }
             Err(error) => {
                 let _ = app.log_sender.send(format!(

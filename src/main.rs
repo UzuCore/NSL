@@ -785,6 +785,7 @@ struct NslApp {
     batch_index_paths: HashSet<PathBuf>,
     batch_journal_dirty: bool,
     batch_journal_retry_at: Option<std::time::Instant>,
+    batch_cleanup_pending: bool,
     local_merge_group: Option<app::update_batch::LocalMergeGroup>,
     local_merge_group_excluded: HashSet<(String, PathBuf)>,
     scan_is_publication_index: bool,

@@ -44,6 +44,8 @@ struct SavedJob {
     transfer_finished: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     download_dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download_modified: Option<std::time::SystemTime>,
     status: UpdateBatchJobStatus,
 }
 
@@ -133,6 +135,7 @@ fn snapshot_jobs(batch: &UpdateBatch) -> Vec<SavedJob> {
                 original_size: job.original_size,
                 transfer_finished: job.transfer_finished,
                 download_dismissed: job.download_dismissed,
+                download_modified: job.download_modified,
                 status: job.status.clone(),
             })
         })
@@ -371,6 +374,7 @@ fn restore_batch(kind: BatchKind, jobs: Vec<SavedJob>) -> Option<UpdateBatch> {
             original_size: saved.original_size,
             transfer_finished: saved.transfer_finished,
             download_dismissed: saved.download_dismissed,
+            download_modified: saved.download_modified,
             recovering_since: Some(std::time::Instant::now()),
             status,
             verifying: None,
@@ -444,6 +448,7 @@ mod tests {
                     original_size: 900,
                     transfer_finished: true,
                     download_dismissed: false,
+                    download_modified: None,
                     recovering_since: None,
                     status: UpdateBatchJobStatus::Verifying,
                     verifying: None,

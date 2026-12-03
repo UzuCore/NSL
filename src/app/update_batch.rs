@@ -491,6 +491,9 @@ fn spawn_batch_merge(
         return;
     }
     job.transfer_finished = true;
+    job.download_modified = std::fs::metadata(&job.output)
+        .and_then(|m| m.modified())
+        .ok();
     let path = job.output.clone();
     let directory = job.directory.clone();
     let title_id = row.title_id.clone();
@@ -771,6 +774,9 @@ impl NslApp {
                 &mut self.dlc_batch
             };
             let job = batch.as_mut().unwrap().rows[*index].job.as_mut().unwrap();
+            job.download_modified = std::fs::metadata(&job.output)
+                .and_then(|m| m.modified())
+                .ok();
             job.status = Status::Verifying;
             job.merge_control = Some(Arc::clone(&control));
         }
@@ -941,6 +947,164 @@ impl NslApp {
             let _ = self
                 .log_sender
                 .send(format!("다운로드 작업 {removed}개 정리 · 재다운로드 가능"));
+        }
+    }
+
+    /// Only clean a whole transfer after every referenced update/DLC has a
+    /// durable merge publication and a current, verified library DB entry.
+    /// Never turn a failed/partial publication into data loss.
+    pub(crate) fn cleanup_published_batch_downloads(&mut self) {
+        use update_batch::UpdateBatchJobStatus as Status;
+        if self.batch_journal_dirty
+            || self.local_merge_group.is_some()
+            || self.scan_result.is_some()
+        {
+            return;
+        }
+        let Some(engine) = self.torrent_engine.clone() else {
+            return;
+        };
+        let root = self.base_dir.join("downloads");
+        let Ok(canonical_root) = root.canonicalize() else {
+            return;
+        };
+        let publications = update_manifest::restored_publication_paths(
+            self.update_batch.as_ref(),
+            self.dlc_batch.as_ref(),
+        );
+        let mut groups =
+            std::collections::BTreeMap::<PathBuf, Vec<&update_batch::UpdateBatchRow>>::new();
+        for row in self
+            .update_batch
+            .iter()
+            .chain(self.dlc_batch.iter())
+            .flat_map(|batch| &batch.rows)
+        {
+            if let Some(job) = &row.job {
+                groups.entry(job.directory.clone()).or_default().push(row);
+            }
+        }
+        let mut indexed =
+            HashMap::<PathBuf, Option<(Vec<scanner::Content>, torrent::BatchCleanupFile)>>::new();
+        let mut ready = Vec::new();
+        for (folder, rows) in groups {
+            if folder.parent() != Some(root.as_path())
+                || engine.has_registered_folder(&folder)
+                || self
+                    .pending_download_removals
+                    .values()
+                    .any(|pending| pending == &folder)
+            {
+                continue;
+            }
+            let mut inputs = std::collections::BTreeMap::new();
+            let mut outputs = std::collections::BTreeMap::new();
+            let mut absent = true;
+            let valid = rows.iter().all(|row| {
+                let Some(job) = &row.job else { return false; };
+                let Status::Merged(output) = &job.status else { return false; };
+                let Some(modified) = job.download_modified else { return false; };
+                if !job.transfer_finished || job.download_dismissed || job.verifying.is_some() || job.merge_control.is_some()
+                    || job.expected_file_size == 0 || !publications.contains(output) || output == &row.original_path
+                    || !job.output.starts_with(&folder) || !row.original_path.canonicalize().is_ok_and(|path| !path.starts_with(&canonical_root)) {
+                    return false;
+                }
+                if !indexed.contains_key(output) {
+                    let contents = (|| -> anyhow::Result<(Vec<scanner::Content>, torrent::BatchCleanupFile)> {
+                        let path = output.canonicalize()?;
+                        anyhow::ensure!(!path.starts_with(&canonical_root), "publication inside download storage");
+                        let meta = std::fs::symlink_metadata(output)?;
+                        anyhow::ensure!(meta.file_type().is_file(), "publication is not an ordinary file");
+                        let modified = meta.modified()?;
+                        let mtime = modified.duration_since(std::time::UNIX_EPOCH)?.as_secs_f64();
+                        let contents = self.db.indexed_contents_at(&normalize_scan_path(output), i64::try_from(meta.len())?, mtime)?;
+                        Ok((contents, torrent::BatchCleanupFile { path: output.clone(), size: meta.len(), modified }))
+                    })().ok();
+                    indexed.insert(output.clone(), contents);
+                }
+                let Some((contents, stamp)) = &indexed[output] else { return false; };
+                let trusted = |content: &scanner::Content| matches!(content.source.as_str(), "header_cnmt" | "header_native" | "header_native_card");
+                let contains = |kind: &str, id: &str, version: i64| contents.iter().any(|content| {
+                    trusted(content) && content.content_type == kind && content.version >= version
+                        && content.title_id.as_deref().is_some_and(|actual| actual.eq_ignore_ascii_case(id))
+                });
+                if !contains("base", &row.title_id, 0) { return false; }
+                let (kind, id) = if let Some(dlc) = &row.dlc_id {
+                    ("dlc", dlc.clone())
+                } else {
+                    let Ok(base) = u64::from_str_radix(&row.title_id, 16) else { return false; };
+                    ("update", format!("{:016X}", base | 0x800))
+                };
+                if !contains(kind, &id, job.expected_version) { return false; }
+                outputs.insert(output.clone(), stamp.clone());
+                absent &= missing_local_download(&self.base_dir, job);
+                let input = torrent::BatchCleanupFile { path: job.output.clone(), size: job.expected_file_size, modified };
+                if let Some(prior) = inputs.insert(job.output.clone(), input) {
+                    if prior.size != job.expected_file_size || prior.modified != modified { return false; }
+                }
+                true
+            });
+            if valid && !inputs.is_empty() {
+                ready.push((
+                    folder,
+                    inputs.into_values().collect::<Vec<_>>(),
+                    outputs.into_values().collect::<Vec<_>>(),
+                    absent,
+                ));
+            }
+        }
+        for (folder, inputs, outputs, absent) in ready {
+            match engine.request_batch_cleanup(&folder, inputs, outputs) {
+                Ok(Some(key)) => {
+                    self.pending_download_removals.insert(key, folder);
+                }
+                Ok(None) if absent && !engine.has_registered_folder(&folder) => {
+                    // Recovery after deletion completed but before its journal acknowledgement.
+                    self.mark_completed_batch_cleanup(&folder);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = self
+                        .log_sender
+                        .send(format!("병합 완료 다운로드 자동 정리 보류: {error}"));
+                }
+            }
+        }
+    }
+
+    fn mark_completed_batch_cleanup(&mut self, folder: &Path) {
+        let mut cleaned = 0;
+        for row in self
+            .update_batch
+            .iter_mut()
+            .chain(self.dlc_batch.iter_mut())
+            .flat_map(|batch| &mut batch.rows)
+        {
+            if let Some(job) = row.job.as_mut().filter(|job| {
+                job.directory == folder
+                    && job.transfer_finished
+                    && !job.download_dismissed
+                    && matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_))
+            }) {
+                job.download_dismissed = true;
+                cleaned += 1;
+            }
+        }
+        if cleaned > 0 {
+            self.persist_batch_jobs();
+            let _ = self.log_sender.send(format!(
+                "병합·라이브러리 반영 완료 · 다운로드 {cleaned}개 자동 삭제 완료"
+            ));
+        }
+    }
+
+    pub(crate) fn finish_completed_batch_cleanup(&mut self, key: &str, success: bool) {
+        if let Some(folder) = self
+            .pending_download_removals
+            .remove(key)
+            .filter(|_| success)
+        {
+            self.mark_completed_batch_cleanup(&folder);
         }
     }
 
@@ -1287,7 +1451,8 @@ impl NslApp {
                                     | update_batch::UpdateBatchJobStatus::Verified
                             ))
                             || (matches!(job.status, update_batch::UpdateBatchJobStatus::Merged(_))
-                                && (unfinished.contains(&row.title_id.to_ascii_uppercase())
+                                && ((!job.download_dismissed && job.download_modified.is_some())
+                                    || unfinished.contains(&row.title_id.to_ascii_uppercase())
                                     || active_other
                                         .iter()
                                         .any(|other| same_base_family(row, other))))
@@ -1812,6 +1977,7 @@ impl NslApp {
                             original_size,
                             transfer_finished: false,
                             download_dismissed: false,
+                            download_modified: None,
                             recovering_since: None,
                             status: update_batch::UpdateBatchJobStatus::Queued,
                             verifying: None,

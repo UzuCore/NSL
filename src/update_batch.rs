@@ -93,6 +93,9 @@ pub(crate) struct UpdateBatchJob {
     pub(crate) transfer_finished: bool,
     /// Preserve publication lineage after explicitly dismissing the download.
     pub(crate) download_dismissed: bool,
+    /// Last-write timestamp of the completed input at native merge launch.
+    /// Never automatically remove a file that changed after that handoff.
+    pub(crate) download_modified: Option<std::time::SystemTime>,
     pub(crate) recovering_since: Option<std::time::Instant>,
     pub(crate) status: UpdateBatchJobStatus,
     pub(crate) verifying: Option<mpsc::Receiver<Result<Option<PathBuf>, String>>>,
